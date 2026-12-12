@@ -13,14 +13,20 @@ type Point = { x: number; y: number }; // 画布归一化坐标 [0,1]²（u 向�
 const FAMILY_LABEL: Record<FunctionFamily, string> = { linear: '直线', quadratic: '抛物线', sine: '正弦' };
 const FAMILIES: FunctionFamily[] = ['linear', 'quadratic', 'sine'];
 const clamp01 = (v: number) => Math.max(0, Math.min(1, v));
+/** 两层笔迹是否几乎同一形状：任务 C 不接受把同一个形状画两遍充当“对比”。 */
+const sameFit = (a: FunctionFit, b: FunctionFit) => {
+  if (a.family !== b.family || b.family !== a.family) return false;
+  if (a.family === 'linear') return b.family === 'linear' && Math.abs(a.k - b.k) < 0.08;
+  if (a.family === 'quadratic') return b.family === 'quadratic' && Math.abs(a.a - b.a) < 0.08;
+  return b.family === 'sine' && Math.abs(a.amp - b.amp) < 0.06 && Math.abs(a.period - b.period) < 0.2;
+};
 /** 画布坐标 → 数学坐标：x∈[-1,1] 向右，y∈[-1,1] 向上。 */
 const toMath = (p: Point): Sample => ({ x: p.x * 2 - 1, y: 1 - 2 * p.y });
 
 const HINTS: Record<Task, string[]> = {
   free: ['先随意画几笔，看看系统把你的手势认成了什么。', '幅度太小的笔迹会被拒识——画得舒展一些。', '试试同一形状画三遍，看表达式稳不稳定。'],
   A: ['先看曲线整体走向：一直升或一直降是直线，只弯一次是抛物线，来回起伏是正弦。', '数弯折次数：零次=直线，一次=抛物线，两次以上=正弦。', '看对称性：正弦上下对称，抛物线只朝一个方向弯。'],
-  B: ['看清目标里的方向词：上升/下降/开口方向。', '幅度要明显——贴着中线画会被当成"没画东西"拒识。', '一次从左到右扫完，中途不要停顿或折返；拿不准可看参考虚线。'],
-  C: ['画完第一笔会自动存为对比①，再画一笔存为对比②。', '对比两行表达式：斜率、开口方向还是振幅变了？', '试着只改变一个量（比如振幅），差异会一目了然。'],
+  B: ['看清目标里的方向词：上升/下降/开口方向。', '幅度要明显——贴着中线画会被当成"没画东西"拒识。', '一次从左到右扫完，中途不要停顿或折返；拿不准可看参考虚线。'],  C: ['画完第一笔会自动存为对比①，再画一笔存为对比②。', '对比两行表达式：斜率、开口方向还是振幅变了？', '试着只改变一个量（比如振幅），差异会一目了然。'],
 };
 
 /** 函数画布：网格坐标轴 + 目标虚线 + 笔迹 + 拟合曲线。 */
@@ -77,12 +83,23 @@ export function FunctionsScene({ active }: SceneProps) {
   const { notify, drag, pauseRecognition } = useServices();
   const [task, setTask] = useState<Task>('free');
   const [stroke, setStroke] = useState<Point[]>([]);
+  /** 最近一笔的识别结果（学生或灵犀示范都可能更新它，用于画布与右栏显示）。 */
   const [fit, setFit] = useState<FunctionFit | null>(null);
+  /** 学生自己最近一笔被识别出的结果：判题、任务推进与灵犀的感知只看它——灵犀示范的笔迹不算学生画的。 */
+  const [studentFit, setStudentFit] = useState<FunctionFit | null>(null);
+  /** 同步镜像：总线订阅只注册一次，回调里读 state 会拿到订阅那一刻的旧值。 */
+  const studentFitRef = useRef<FunctionFit | null>(null);
+  studentFitRef.current = studentFit;
+  /** 连续被拒识的笔数（学生笔迹）：连着两笔认不出来才是“画不出”，早先认出过一笔不算。 */
+  const [rejectStreak, setRejectStreak] = useState(0);
   const [aIndex, setAIndex] = useState(0);
   const [predFamily, setPredFamily] = useState<'' | FunctionFamily>('');
   const [verdictA, setVerdictA] = useState<null | boolean>(null);
   const [bIndex, setBIndex] = useState(0);
   const [savedC, setSavedC] = useState<FunctionFit[]>([]);
+  /** 对比记录的同步镜像：一笔画完时在事件里就要判定“与上一笔是否同一形状”。 */
+  const savedCRef = useRef<FunctionFit[]>([]);
+  savedCRef.current = savedC;
   const [strokeCount, setStrokeCount] = useState(0);
   const [explanation, setExplanation] = useState('');
   const [completed, setCompleted] = useState(false);
@@ -96,37 +113,66 @@ export function FunctionsScene({ active }: SceneProps) {
   live.current = { task, aTarget: A_TARGETS[aIndex], bTarget: B_TARGETS[bIndex] };
   const aTarget = A_TARGETS[aIndex];
   const bTarget = B_TARGETS[bIndex];
-  const bSatisfied = fit ? bTarget.check(fit) : false;
-  const cSatisfied = savedC.length >= 2;
+  const bSatisfied = studentFit ? bTarget.check(studentFit) : false;
+  // 任务 C 的对比必须是两种不同形状：同一形状画两遍没有“差异”可解释，不算完成。
+  const cSatisfied = savedC.length >= 2 && !sameFit(savedC[0], savedC[1]);
 
   const emit = (intent: Parameters<typeof bus.emit>[0]['intent'], value?: string, source: Parameters<typeof bus.emit>[0]['source'] = 'mouse') =>
     bus.emit({ scene: 'functions', source, intent, phase: 'end', value });
   const emitDrag = (phase: 'start' | 'update' | 'end' | 'cancel', position?: Point, source: 'mouse' | 'hand' | 'keyboard' = 'mouse') =>
     bus.emit({ scene: 'functions', source, intent: 'drag', phase, position });
 
-  /** 一笔完成：过短/过平给出引导，识别成功则更新拟合并按任务推进。 */
-  const finishStroke = (pts: Point[]) => {
+  /** 当前这一笔是谁画的：灵犀示范时为 'agent'——它的收笔不算学生操作，它的取消也不该清掉学生刚起的笔。 */
+  const strokeOwner = useRef<'student' | 'agent'>('student');
+  /** 学生这一笔的来源（鼠标/手势/键盘），识别结果的语义事件如实标注。 */
+  const strokeSource = useRef<'mouse' | 'hand' | 'keyboard'>('mouse');
+
+  /** 一笔完成（学生）：过短/过平给出引导，识别成功则更新拟合并按任务推进。 */
+  const finishStudentStroke = (pts: Point[]) => {
     setStrokeCount(c => c + 1);
-    if (pts.length < 8) { notify('这一笔太短——捏合落笔后，请从画布左侧一路扫到右侧再松开。'); return; }
+    if (pts.length < 8) { setRejectStreak(c => c + 1); notify('这一笔太短——捏合落笔后，请从画布左侧一路扫到右侧再松开。'); return; }
     const r = classify(pts.map(toMath));
-    if (!r) { notify('没认出这一笔。幅度至少占画布高度的一成，且尽量保持在画布内，再试一次。'); return; }
-    setFit(r);
-    emit('point', r.family, 'hand');
+    if (!r) { setRejectStreak(c => c + 1); notify('没认出这一笔。幅度至少占画布高度的一成，且尽量保持在画布内，再试一次。'); return; }
+    setRejectStreak(0); setFit(r); setStudentFit(r);
+    emit('point', r.family, strokeSource.current);
     notify(`识别成功：${FAMILY_LABEL[r.family]} · ${formatFit(r)}`);
     if (live.current.task === 'B') {
       const ok = live.current.bTarget.check(r);
       notify(ok ? `✓ 达成！这一笔符合「${live.current.bTarget.zh}」。补充解释后提交。` : `这一笔是${FAMILY_LABEL[r.family]}——还不符合「${live.current.bTarget.zh}」，参考提示再试一次。`);
     }
-    if (live.current.task === 'C') setSavedC(v => [...v, r].slice(-2));
+    if (live.current.task === 'C') {
+      const prev = savedCRef.current.at(-1);
+      // 形状与上一笔几乎相同就不入对比：否则“画两遍同一条线”也能凑成一次对比。
+      if (prev && sameFit(prev, r)) { notify('这一笔与对比① 几乎是同一个形状——换一种形状再画（比如从直线换成正弦波）。'); return; }
+      setSavedC(v => [...v, r].slice(-2));
+    }
   };
+
+  /** 灵犀示范的一笔：只展示识别结果（让学生看到“松手即识别”），不计入学生的笔数、不判题、不存对比。 */
+  const finishAgentStroke = (pts: Point[]) => {
+    const r = pts.length < 8 ? null : classify(pts.map(toMath));
+    if (!r) { notify('这一笔示范没有识别出来——可以让灵犀再画一次。'); return; }
+    setFit(r);
+    emit('point', r.family, 'agent');
+    notify(`示范完成——松手即识别：${FAMILY_LABEL[r.family]} · ${formatFit(r)}。轮到你了：试着画出同样的形状。`);
+  };
+  /** 最近一笔是谁画的：撤销时据此判断要撤的是灵犀的示范还是学生的笔迹。 */
+  const lastStrokeOwner = useRef<'student' | 'agent'>('student');
 
   // 语义事件：鼠标与手势共用同一条 drag 路径（白板模式）；任务与撤销、语音同源。
   useEffect(() => bus.subscribe(e => {
     lastActivity.current = Date.now();
     if (e.scene !== 'functions' && e.intent !== 'switch') return;
     if (e.intent === 'drag') {
-      if (e.phase === 'cancel') { drag.current = null; clearStroke(); return; }
+      // 灵犀的取消只收拾它自己的笔迹：学生已经起笔插手时，迟到的那声 cancel 不能把学生的笔迹清掉。
+      if (e.phase === 'cancel') {
+        if (e.source !== 'agent') { strokeOwner.current = 'student'; drag.current = null; clearStroke(); }
+        else if (strokeOwner.current === 'agent') { drag.current = null; clearStroke(); }
+        return;
+      }
       if (e.phase === 'start' && e.position) {
+        strokeOwner.current = e.source === 'agent' ? 'agent' : 'student';
+        if (e.source === 'mouse' || e.source === 'hand' || e.source === 'keyboard') strokeSource.current = e.source;
         drag.current = { scene: 'functions', x: e.position.x, y: e.position.y };
         strokeRef.current = [e.position]; setStroke(strokeRef.current);
         return;
@@ -140,15 +186,24 @@ export function FunctionsScene({ active }: SceneProps) {
         return;
       }
       if (e.phase === 'end' && drag.current?.scene === 'functions') {
+        const byAgent = strokeOwner.current === 'agent';
         drag.current = null;
-        if (strokeRef.current.length) finishStroke(strokeRef.current);
+        lastStrokeOwner.current = byAgent ? 'agent' : 'student';
+        if (strokeRef.current.length) (byAgent ? finishAgentStroke : finishStudentStroke)(strokeRef.current);
         return;
       }
     }
-    if (e.intent === 'undo') { setFit(null); clearStroke(); setSavedC(v => v.slice(0, -1)); notify('已撤销最后一笔。'); }
+    if (e.intent === 'undo') {
+      // 撤销只看最近一笔的归属：灵犀的示范不该把学生自己的识别结果与对比记录一起抹掉。
+      if (lastStrokeOwner.current === 'agent') {
+        clearStroke(); setFit(studentFitRef.current); notify('已擦掉灵犀的示范笔迹。');
+        return;
+      }
+      setFit(null); setStudentFit(null); clearStroke(); setSavedC(v => v.slice(0, -1)); notify('已撤销最后一笔。');
+    }
     if (e.intent === 'hint') setHint(v => Math.min(2, v + 1));
     if (e.intent === 'reset') {
-      clearStroke(); setFit(null); setPredFamily(''); setVerdictA(null); setSavedC([]);
+      clearStroke(); setFit(null); setStudentFit(null); setRejectStreak(0); setStrokeCount(0); setPredFamily(''); setVerdictA(null); setSavedC([]);
       setExplanation(''); setCompleted(false); setHint(0); setStartedAt(Date.now());
     }
     if (e.intent === 'predict' && task === 'A') {
@@ -160,6 +215,7 @@ export function FunctionsScene({ active }: SceneProps) {
   }), [task, predFamily, aTarget, bTarget, startedAt, notify]);
 
   // 手势策略：视口坐标 → 画布相对坐标，与鼠标走同一条 drag 路径（画布 ±边距内起笔）。
+  // 只在“这一笔由手势起笔”时才续笔：灵犀示范或鼠标笔迹期间手在画面前晃，不能把手势点混进去。
   useScenePolicy('functions', (sample: HandSample) => {
     if (sample.phase === 'cancel') { emitDrag('cancel', undefined, 'hand'); return; }
     const px = sample.x * window.innerWidth, py = sample.y * window.innerHeight;
@@ -169,8 +225,9 @@ export function FunctionsScene({ active }: SceneProps) {
         emitDrag('start', { x: clamp01((px - rect.left) / rect.width), y: clamp01((py - rect.top) / rect.height) }, 'hand');
       return;
     }
-    if (drag.current?.scene === 'functions' && sample.phase === 'end') { emitDrag('end', undefined, 'hand'); return; }
-    if (drag.current?.scene === 'functions' && sample.pinching && rect)
+    const mine = drag.current?.scene === 'functions' && strokeOwner.current === 'student' && strokeSource.current === 'hand';
+    if (mine && sample.phase === 'end') { emitDrag('end', undefined, 'hand'); return; }
+    if (mine && sample.pinching && rect)
       emitDrag('update', { x: clamp01((px - rect.left) / rect.width), y: clamp01((py - rect.top) / rect.height) }, 'hand');
   });
 
@@ -180,14 +237,15 @@ export function FunctionsScene({ active }: SceneProps) {
     const fam: FunctionFamily | null = t.includes('抛物线') ? 'quadratic'
       : (t.includes('正弦') || t.includes('波浪')) ? 'sine' : t.includes('直线') ? 'linear' : null;
     if (fam) {
-      if (live.current.task === 'A') setPredFamily(fam);
+      // 判定已经公布后不再改选项：否则“答错→语音换成正确答案”就能把错答洗成对答。
+      if (live.current.task === 'A' && !verdictA) setPredFamily(fam);
       notify(`语音 · 已选择「${FAMILY_LABEL[fam]}」`);
       const ms = speak(`已选择${FAMILY_LABEL[fam]}`);
       if (ms) pauseRecognition(ms + 800);
       return true;
     }
     if (t.includes('清除') || t.includes('重画')) {
-      clearStroke(); setFit(null);
+      clearStroke(); setFit(null); setStudentFit(null);
       notify('已清除笔迹，可以重画。');
       return true;
     }
@@ -195,6 +253,7 @@ export function FunctionsScene({ active }: SceneProps) {
   });
 
   // 灵犀演示：亲手画目标曲线——经统一 drag 通道（与鼠标/手势同一条路径）逐点流出，end 后自动识别。
+  // 收笔的识别结果以 source=agent 上报：灵犀自己的动作不能触发“学生操作 → 打断演示”。
   const demoCancel = useRef(false);
   const runDrawDemo = async (param?: string) => {
     demoCancel.current = false;
@@ -205,13 +264,11 @@ export function FunctionsScene({ active }: SceneProps) {
       : FAMILY_CURVES.sine;
     notify('灵犀开始示范：捏合落笔，从画布最左一路扫到最右——看高度怎么随位置变化。');
     await emitDragStroke(sampleCurve(f), 18, () => demoCancel.current);
-    if (demoCancel.current) return;
-    notify('示范完成——松手即识别。轮到你了：试着画出同样的形状。');
   };
   useSceneAgent('functions', {
     run: async (script, param) => {
       if (script === 'draw-target') await runDrawDemo(param);
-      else if (script === 'clear') { clearStroke(); setFit(null); notify('灵犀已清空笔迹，画布归零。'); }
+      else if (script === 'clear') { clearStroke(); setFit(null); setStudentFit(null); notify('灵犀已清空笔迹，画布归零。'); }
     },
     cancel: () => { demoCancel.current = true; },
   });
@@ -223,13 +280,18 @@ export function FunctionsScene({ active }: SceneProps) {
   };
   const pointerProps = {
     onPointerDown: (e: React.PointerEvent<HTMLCanvasElement>) => {
+      if (e.button !== 0 || e.isPrimary === false) return;  // 只认左键/主指针
       try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* 合成事件没有活动指针 */ }
       pointerState.current.down = true;
       emitDrag('start', pointerPos(e));
     },
-    onPointerMove: (e: React.PointerEvent<HTMLCanvasElement>) => { if (drag.current?.scene === 'functions') emitDrag('update', pointerPos(e)); },
+    // 只有本画布真的按下过才续笔：否则鼠标只是从画布上划过，也会接到灵犀的示范笔迹里。
+    onPointerMove: (e: React.PointerEvent<HTMLCanvasElement>) => {
+      if (!pointerState.current.down || drag.current?.scene !== 'functions' || strokeOwner.current !== 'student' || strokeSource.current !== 'mouse') return;
+      emitDrag('update', pointerPos(e));
+    },
     onPointerUp: () => { if (pointerState.current.down) { pointerState.current.down = false; emitDrag('end'); } },
-    onPointerCancel: () => emitDrag('cancel'),
+    onPointerCancel: () => { pointerState.current.down = false; emitDrag('cancel'); },
   };
 
   useEffect(() => {
@@ -241,8 +303,9 @@ export function FunctionsScene({ active }: SceneProps) {
 
   useSceneSnapshot('functions', () => ({
     startedAt: new Date(startedAt).toISOString(), durationSeconds: Math.round((Date.now() - startedAt) / 1000),
-    task, hints: hint, explanation, completed, strokes: strokeCount,
-    lastFit: fit ? { family: fit.family, rmse: Number(fit.rmse.toFixed(4)) } : null,
+    task, hints: hint, explanation, completed, strokes: strokeCount, rejectStreak,
+    // 灵犀只看学生自己的识别结果：示范笔迹不算学生的“最近一笔”。
+    lastFit: studentFit ? { family: studentFit.family, rmse: Number(studentFit.rmse.toFixed(4)) } : null,
     quiz: task === 'A' ? { target: aTarget.zh, prediction: predFamily || null, correct: verdictA } : null,
     construct: task === 'B' ? { target: bTarget.zh, satisfied: bSatisfied } : null,
     compare: task === 'C' ? { saved: savedC.map(formatFit) } : null,
@@ -279,27 +342,29 @@ export function FunctionsScene({ active }: SceneProps) {
           <div className="chips">
             {FAMILIES.map(f => <button key={f} disabled={!!verdictA} className={predFamily === f ? 'selected' : ''} onClick={() => setPredFamily(f)}>{FAMILY_LABEL[f]}</button>)}
           </div>
-          <button className="primary" disabled={!predFamily || !!verdictA} onClick={() => emit('predict')}>提交预测</button>
+          <button className="primary" disabled={!predFamily || !!verdictA} onClick={() => emit('predict', predFamily || undefined)}>提交预测</button>
           {verdictA !== null && <p className="notice">{verdictA ? `✓ 正确！答案是${FAMILY_LABEL[aTarget.family]}：${aTarget.eq}` : `✗ 答案是${FAMILY_LABEL[aTarget.family]}：${aTarget.eq}——再画一笔感受一下。`}</p>}
-          <button onClick={() => { setAIndex((aIndex + 1) % A_TARGETS.length); setPredFamily(''); setVerdictA(null); setHint(0); notify('已切换到新题目。'); }}>换一题</button>
+          {/* 换题 = 新的一题：上一题的“已完成”与解释一并清掉，否则下一题永远提交不了。 */}
+          <button onClick={() => { setAIndex((aIndex + 1) % A_TARGETS.length); setPredFamily(''); setVerdictA(null); setHint(0); setCompleted(false); setExplanation(''); notify('已切换到新题目。'); }}>换一题</button>
         </> : task === 'B' ? <>
           <p>{bTarget.prompt}</p>
           <p className={bSatisfied ? 'notice' : 'help'}>{bSatisfied ? `✓ 达成！最近一笔符合「${bTarget.zh}」。补充解释后提交。` : '画一笔试试——识别结果会显示在右侧，满足条件即达成。'}</p>
+          <button onClick={() => { const next = (bIndex + 1) % B_TARGETS.length; setBIndex(next); setCompleted(false); setExplanation(''); setHint(0); notify(`新目标：${B_TARGETS[next].zh}。`); }}>换一个目标</button>
         </> : task === 'C' ? <>
           {savedC.length === 0 && <p className="help">还没有笔迹。画第一笔（如一条直线）。</p>}
           {savedC.map((s, i) => <p key={i} className="help">对比{i + 1}：{FAMILY_LABEL[s.family]} · {formatFit(s)}</p>)}
           {savedC.length === 1 && <p className="help">再画一笔形状不同的（如一个波），完成对比。</p>}
-          {cSatisfied && <p className="notice">✓ 两笔已就绪！对比表达式，解释差异后提交。</p>}
-        </> : <p>{fit ? `最近一笔：${FAMILY_LABEL[fit.family]}（识别残差 ${fit.rmse.toFixed(3)}）` : '还没有笔迹。捏合或按住鼠标，从左到右画一笔。'}</p>}
+          {savedC.length === 2 && sameFit(savedC[0], savedC[1]) && <p className="help">两次画出来的形状几乎一样——换一种形状（比如从直线换成正弦波）才能看出差别。</p>}
+          {cSatisfied && <p className="notice">✓ 两笔已就绪！对比表达式，解释差异后提交。</p>}        </> : <p>{fit ? `最近一笔：${FAMILY_LABEL[fit.family]}（识别残差 ${fit.rmse.toFixed(3)}）` : '还没有笔迹。捏合或按住鼠标，从左到右画一笔。'}</p>}
       </div>
       <div className="panel result">
         <h3>② 拟合识别</h3>
         {fit ? <>
           <div className="big-number" style={{ fontSize: 22 }}>{FAMILY_LABEL[fit.family]}</div>
           <p>{formatFit(fit)}</p>
-          <p className="help">{fit.family === 'linear' ? `斜率 k = ${fit.k.toFixed(2)}（每扫过一个画布宽，高度变化 ${fit.k.toFixed(2)}），截距 b = ${fit.b.toFixed(2)}。`
+          <p className="help">{fit.family === 'linear' ? `斜率 k = ${fit.k.toFixed(2)}（每扫过一个画布宽，高度变化 ${(2 * fit.k).toFixed(2)}），截距 b = ${fit.b.toFixed(2)}。`
             : fit.family === 'quadratic' ? `开口${fit.a > 0 ? '向上（碗）' : '向下（拱）'}，弯曲程度 a = ${fit.a.toFixed(2)}。`
-            : `振幅 ${fit.amp.toFixed(2)}，周期 ${fit.period.toFixed(2)} 个画布宽，中线 y = ${fit.mid.toFixed(2)}。`}</p>
+            : `振幅 ${fit.amp.toFixed(2)}，周期 ${(fit.period / 2).toFixed(2)} 个画布宽，中线 y = ${fit.mid.toFixed(2)}。`}</p>
         </> : <p className="help">画一笔后，这里会显示识别出的函数族、表达式与参数含义。</p>}
         <p className="help">识别 = 最小二乘拟合 + 族间简约性比较（离线确定性计算，见 functionFit 单测）。</p>
       </div>

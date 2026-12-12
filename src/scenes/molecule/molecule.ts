@@ -124,8 +124,31 @@ export function freeValenceHint(atoms: Atom[], bonds: Bond[]): string {
   return `还有空余键位：${free.slice(0, 4).map(x => `${ELEMENT_ZH[x.a.el]}#${x.a.id} 余 ${x.n}`).join('、')}${free.length > 4 ? ' 等' : ''}。`;
 }
 
-/** 常见分子的中文名（化学式→名；C2H6O 有乙醇/二甲醚两解，故意不收录）。 */
+/** 完整分子：非空、无超价/重复键、整体连通，且每个原子的价键都已连满。
+ *  任务 B/C 的判题口径——只看“合法 + 化学式”会把 O–C–O 单键当成 CO2、把没连完的碎片当成合格结构。 */
+export function isCompleteMolecule(atoms: Atom[], bonds: Bond[]): boolean {
+  return atoms.length > 0 && validateMolecule(atoms, bonds).ok && fullValenceIds(atoms, bonds).length === atoms.length;
+}
+
+/** 结构感知的中文名：只给完整分子命名；C4H10 按碳骨架区分正丁烷/异丁烷（化学式相同，不能都叫“丁烷”）。 */
+export function moleculeName(atoms: Atom[], bonds: Bond[]): string | null {
+  if (!isCompleteMolecule(atoms, bonds)) return null;
+  const formula = molecularFormula(atoms);
+  if (formula !== 'C4H10') return NAME_ZH[formula] ?? null;
+  const elOf = new Map(atoms.map(a => [a.id, a.el]));
+  const carbonDegree = new Map<number, number>();
+  for (const b of bonds) {
+    if (elOf.get(b.a) !== 'C' || elOf.get(b.b) !== 'C') continue;
+    carbonDegree.set(b.a, (carbonDegree.get(b.a) ?? 0) + 1);
+    carbonDegree.set(b.b, (carbonDegree.get(b.b) ?? 0) + 1);
+  }
+  // 中心碳连着另外三个碳 = 叉链（异丁烷）；否则是直链。
+  return [...carbonDegree.values()].some(d => d === 3) ? '异丁烷（2-甲基丙烷）' : '正丁烷';
+}
+
+/** 常见分子的中文名（化学式→名）。C2H6O 有乙醇/二甲醚两解，故意不收录；
+ *  C4H10 的正/异丁烷由 moleculeName 按结构判定，这里同样不收录。 */
 export const NAME_ZH: Record<string, string> = {
   H2O: '水', H2O2: '过氧化氢', O2: '氧气', CO2: '二氧化碳', NH3: '氨', CH4: '甲烷',
-  CH2O: '甲醛', CH4O: '甲醇', C4H10: '丁烷',
+  CH2O: '甲醛', CH4O: '甲醇',
 };

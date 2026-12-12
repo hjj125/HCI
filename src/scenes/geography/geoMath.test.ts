@@ -81,4 +81,42 @@ describe('语音国名定位匹配', () => {
     expect(matchCountry('定位中国', list)!.name).toBe('China'); // 常用简称经别名表命中
     expect(matchCountry('今天天气不错', list)).toBeNull();
   });
+  it('最长名优先不被别名表里的短名截断；别名映射到数据里的正式名；普通句子里的国名不算定位指令', () => {
+    const world = [
+      { zh: '印度', name: 'India' }, { zh: '印度尼西亚', name: 'Indonesia' },
+      { zh: '俄罗斯', name: 'Russia' }, { zh: '白俄罗斯', name: 'Belarus' },
+      { zh: '苏丹', name: 'Sudan' }, { zh: '南苏丹', name: 'South Sudan' },
+      { zh: '海地', name: 'Haiti' }, { zh: '蒙古国', name: 'Mongolia' }, { zh: '朝鲜民主主义人民共和国', name: 'North Korea' },
+    ];
+    // 修复前：条件写反，优先返回别名表里的短名——“印度尼西亚”→印度、“白俄罗斯”→俄罗斯、“南苏丹”→苏丹
+    expect(matchCountry('定位印度尼西亚', world)!.name).toBe('Indonesia');
+    expect(matchCountry('定位白俄罗斯', world)!.name).toBe('Belarus');
+    expect(matchCountry('南苏丹', world)!.name).toBe('South Sudan');
+    expect(matchCountry('定位蒙古', world)!.name).toBe('Mongolia');      // 别名“蒙古”→ 正式名“蒙古国”
+    expect(matchCountry('定位朝鲜', world)!.name).toBe('North Korea');
+    expect(matchCountry('我想了解海地的历史', world)).toBeNull();          // 没有定位动词、整句远不止国名
+    expect(matchCountry('海地', world)!.name).toBe('Haiti');
+  });
+});
+
+import { computeCentroids, formatPopulation } from './regionData';
+describe('区域数据的定位点与人口格式', () => {
+  it('定位点优先用数据自带的标注点（LABEL_X / LABEL_Y），而不是多边形顶点平均', () => {
+    // 顶点平均会落在 (150, -10)；跨 180° 经线的岛国（如斐济）按顶点平均甚至算进另一个大洋
+    const poly = (lon: number, lat: number): [number, number][][] => [[[lon, lat], [lon + 10, lat], [lon + 10, lat + 10], [lon, lat], [lon, lat]]];
+    const fiji = {
+      type: 'Feature',
+      properties: { NAME: 'Fiji', NAME_ZH: '斐济', LABEL_X: 178, LABEL_Y: -17.8 },
+      geometry: { type: 'MultiPolygon', coordinates: [poly(170, -20), poly(-180, -16)] },
+    };
+    const c = computeCentroids([fiji as never]);
+    expect(c.get('Fiji')).toEqual({ lat: -17.8, lon: 178, zh: '斐济' });
+  });
+  it('人口用“万 / 亿”表述，数量级正确', () => {
+    expect(formatPopulation(83132799)).toBe('8313 万');        // 修复前：83.13 千万（大了 10 倍）
+    expect(formatPopulation(1366417754)).toBe('13.66 亿');
+    expect(formatPopulation(3225167)).toBe('323 万');
+    expect(formatPopulation(undefined)).toBe('未知');
+    expect(formatPopulation(-1)).toBe('未知');
+  });
 });

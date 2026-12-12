@@ -4,6 +4,7 @@ import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { showGlFallback } from '../glFallback';
 import { buildPetalSurface, planFlower, FLOWERS, type PetalShape } from './flower';
 import { SPECIES, buildLayout, updateBloom } from './bloom';
 import type { DriveState } from './gesture';
@@ -108,6 +109,11 @@ void main() {
 }`;
 
 const CORE_VERT = PETAL_VERT;
+
+/** 风暴花瓣的片元着色器：复用花瓣着色，再乘上每个实例的淡出系数 vF（须在片元侧声明这个 varying）。 */
+const STORM_FRAG = 'varying float vF;\n' + PETAL_FRAG.replace(
+  'float alpha = uOpacity * (0.60 + 0.40 * fres);',
+  'float alpha = uOpacity * (0.60 + 0.40 * fres) * vF;');
 
 const POLLEN_VERT = /* glsl */ `
 attribute float aSeed;
@@ -263,6 +269,7 @@ type PetalNode = {
 
 type MiniNode = {
   group: THREE.Group;
+  geo: THREE.BufferGeometry;
   mat: THREE.ShaderMaterial;
   offset: number;
   sizeMul: number;
@@ -312,7 +319,7 @@ export const BloomVerseView = forwardRef<BloomVerseHandle, Props>(function Bloom
     const el = hostRef.current; if (!el) return;
     let renderer: THREE.WebGLRenderer;
     try { renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true }); }
-    catch { el.textContent = 'WebGL 不可用，请启用硬件加速。'; return; }
+    catch { showGlFallback(el, 'WebGL 不可用，请启用硬件加速。'); return; }
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, QUALITY_DPR[ui.current.quality]));
     el.appendChild(renderer.domElement);
 
@@ -381,7 +388,8 @@ export const BloomVerseView = forwardRef<BloomVerseHandle, Props>(function Bloom
           const mat = m.material as THREE.Material | undefined;
           mat?.dispose?.();
         });
-        flowerGroup.remove(core);
+        // 花芯挂在自转组下（不是 flowerGroup 的直接子节点）：按它实际的父节点摘除，否则旧花芯会留在场上。
+        core.removeFromParent();
         core = null;
       }
       const plan = planFlower(sp);
@@ -442,6 +450,8 @@ export const BloomVerseView = forwardRef<BloomVerseHandle, Props>(function Bloom
       core.scale.setScalar(0.001);
       spinGroup.add(core);
       triggerBurst();
+      // 花海小花的粒子花型跟主花同一个花种：换花种时一并重排。
+      rebuildMinis();
     };
 
     /* ---------- 花粉 / 星尘 ---------- */
@@ -571,7 +581,7 @@ export const BloomVerseView = forwardRef<BloomVerseHandle, Props>(function Bloom
           vDepth = -vp.z;
           gl_Position = projectionMatrix * vp;
         }`,
-      fragmentShader: PETAL_FRAG,
+      fragmentShader: STORM_FRAG,
       uniforms: {
         uRoot: { value: hex(pal0.root) }, uTip: { value: hex(pal0.tip) },
         uEdge: { value: hex(pal0.edge) }, uGlow: { value: hex(pal0.glow) },
@@ -579,11 +589,6 @@ export const BloomVerseView = forwardRef<BloomVerseHandle, Props>(function Bloom
       },
       transparent: true, depthWrite: false, side: THREE.DoubleSide,
     });
-    // 注：PETAL_FRAG 的透明度叠加 vF（风暴实例淡出）。
-    stormMat.fragmentShader = PETAL_FRAG.replace(
-      'float alpha = uOpacity * (0.60 + 0.40 * fres);',
-      'float alpha = uOpacity * (0.60 + 0.40 * fres) * vF;');
-    stormMat.needsUpdate = true;
     const storm = new THREE.InstancedMesh(stormGeo, stormMat, STORM_N);
     storm.frustumCulled = false;
     scene.add(storm);
@@ -594,15 +599,16 @@ export const BloomVerseView = forwardRef<BloomVerseHandle, Props>(function Bloom
     const stormM4 = new THREE.Matrix4(), stormQ = new THREE.Quaternion(), stormS = new THREE.Vector3();
 
     /* ---------- 双手花海（粒子小花） ---------- */
-    const MINI_N = QUALITY_MINIS[ui.current.quality];
     const minis: MiniNode[] = [];
     const miniGroup = new THREE.Group();
     scene.add(miniGroup);
+    /** 花海小花的数量随画质、花型随花种：两者变化时整体重建。 */
     const rebuildMinis = () => {
-      for (const m of minis) { m.mat.dispose(); miniGroup.remove(m.group); }
+      for (const m of minis) { m.mat.dispose(); m.geo.dispose(); miniGroup.remove(m.group); }
       minis.length = 0;
       const layout = buildLayout(SPECIES[MINI_SPECIES[FLOWERS[ui.current.species].id] ?? 0], 900);
-      for (let i = 0; i < MINI_N; i++) {
+      const miniN = QUALITY_MINIS[ui.current.quality];
+      for (let i = 0; i < miniN; i++) {
         const geo = new THREE.BufferGeometry();
         geo.setAttribute('position', new THREE.BufferAttribute(layout.bud, 3));
         geo.setAttribute('aBloomP', new THREE.BufferAttribute(layout.bloom, 3));
@@ -621,10 +627,11 @@ export const BloomVerseView = forwardRef<BloomVerseHandle, Props>(function Bloom
         group.add(pts);
         group.visible = false;
         miniGroup.add(group);
-        minis.push({ group, mat, offset: frac(i * 0.618) , sizeMul: 0.55 + 0.45 * frac(i * 0.377) });
+        minis.push({ group, geo, mat, offset: frac(i * 0.618) , sizeMul: 0.55 + 0.45 * frac(i * 0.377) });
       }
+      // 新建的小花要拿到当前视口下的点大小系数（挂载阶段 resize 尚未就绪，随后由 applyQuality 统一调一次）。
+      if (world.current) resize();
     };
-    rebuildMinis();
 
     /* ---------- 后处理 ---------- */
     const composer = new EffectComposer(renderer);
@@ -675,9 +682,13 @@ export const BloomVerseView = forwardRef<BloomVerseHandle, Props>(function Bloom
     };
 
     const applyQuality = (q: Quality) => {
-      renderer.setPixelRatio(Math.min(window.devicePixelRatio, QUALITY_DPR[q]));
+      const dpr = Math.min(window.devicePixelRatio, QUALITY_DPR[q]);
+      renderer.setPixelRatio(dpr);
+      // 后处理链有自己的像素比（构造时取自 renderer）：只改 renderer 的话合成链仍按旧分辨率渲染，降画质不省性能。
+      composer.setPixelRatio(dpr);
       pollenGeo.setDrawRange(0, QUALITY_POLLEN[q]);
       storm.count = QUALITY_STORM[q];
+      if (minis.length !== QUALITY_MINIS[q]) rebuildMinis();
       resize();
     };
 
@@ -692,21 +703,27 @@ export const BloomVerseView = forwardRef<BloomVerseHandle, Props>(function Bloom
       ? renderer.render(scene, camera)
       : composer.render());
     const stats = { bloom: 0, scale: 1 };
+    let frame = 0, prev = performance.now(), running = false;
     const w = {
       renderer, scene, camera, composer, bloomPass, sprite,
-      petals, petalGroup, flowerGroup, geoCache, stats,
-      rebuildFlower, applyPalette, applyQuality, triggerBurst,
+      petals, petalGroup, flowerGroup, geoCache, stats, minis,
+      rebuildFlower, applyPalette, applyQuality, triggerBurst, resize,
       render: renderNow,
+      /** 渲染链随场景激活启停：场景常驻挂载，隐藏期间不该每帧空转。 */
+      start() {
+        if (running) return;
+        running = true; prev = performance.now(); resize();
+        frame = requestAnimationFrame(tick);
+      },
+      stop() { if (!running) return; running = false; cancelAnimationFrame(frame); },
     };
     world.current = w;
 
-    let frame = 0, prev = performance.now();
     const tick = () => {
       frame = requestAnimationFrame(tick);
       const now = performance.now();
       const t = now / 1000;
       const dt = Math.min((now - prev) / 1000, 0.05); prev = now;
-      if (!ui.current.active) return;
       const d = ui.current.drive.current;
       const is = ui.current.introStart.current;
       const introK = is > 0 ? Math.min(1, (Date.now() - is) / 3200) : 1;
@@ -879,14 +896,14 @@ export const BloomVerseView = forwardRef<BloomVerseHandle, Props>(function Bloom
 
       renderNow();
     };
-    tick();
 
     rebuildFlower(ui.current.species);
     applyPalette(ui.current.palette);
     applyQuality(ui.current.quality);
+    if (ui.current.active) w.start();
 
     return () => {
-      cancelAnimationFrame(frame); observer.disconnect();
+      w.stop(); observer.disconnect();
       scene.traverse(obj => {
         const m = obj as THREE.Mesh;
         if (m.geometry) m.geometry.dispose();
@@ -899,6 +916,13 @@ export const BloomVerseView = forwardRef<BloomVerseHandle, Props>(function Bloom
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // 渲染链随场景激活启停：隐藏期间不再逐帧空转，回到场景时按当前尺寸续上。
+  useEffect(() => {
+    if (!active) return;
+    world.current?.start();
+    return () => world.current?.stop();
+  }, [active]);
 
   return null;
 });

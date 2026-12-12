@@ -21,7 +21,7 @@ export const B_TARGETS: readonly TargetB[] = [
   { zh: '下降的直线', prompt: '画一条「下降的直线」——从左往右越来越低。', hint: '高度匀速下降即可（k < −0.15）。', ref: x => -0.5 * x + 0.1, check: f => f.family === 'linear' && f.k < -0.15 },
   { zh: '开口向上的碗', prompt: '画一个「开口向上的碗」（抛物线）。', hint: '先高后低再高，两端翘起（a > 0.15）。', ref: x => 0.5 * x * x - 0.2, check: f => f.family === 'quadratic' && f.a > 0.15 },
   { zh: '开口向下的拱', prompt: '画一个「开口向下的拱门」（抛物线）。', hint: '中间高两端低（a < −0.15）。', ref: x => -0.5 * x * x + 0.2, check: f => f.family === 'quadratic' && f.a < -0.15 },
-  { zh: '一个完整的波', prompt: '画一个「完整的波」（正弦，在画布内一起一伏）。', hint: '一起一伏是一个周期；完整的波周期不超过 2.2 个画布宽。', ref: x => 0.4 * Math.sin(2 * Math.PI * x / 2), check: f => f.family === 'sine' && f.period <= 2.2 },
+  { zh: '一个完整的波', prompt: '画一个「完整的波」（正弦，在画布内一起一伏）。', hint: '一起一伏是一个周期；完整的波周期不超过 2.2（横轴从 −1 到 1，一个画布宽 = 2 个单位）。', ref: x => 0.4 * Math.sin(2 * Math.PI * x / 2), check: f => f.family === 'sine' && f.period <= 2.2 },
 ];
 
 const sgn = (v: number) => (v >= 0 ? '+ ' : '− ');

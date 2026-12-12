@@ -16,8 +16,9 @@ export function WhiteboardScene({ active }: SceneProps) {
   const [width, setWidth] = useState(4);
   const canvas = useRef<HTMLCanvasElement>(null);
   const spaceDown = useRef(false), spaceWriting = useRef(false);
-  // 隔空书写稳定器：One Euro 自适应滤波 + 最小点距门限（鼠标路径不经过，无延迟代价）。
-  const penPt = useRef<Pt | null>(null);
+  // 隔空书写稳定器：One Euro 两级级联（两倍滚降斜率）+ 最小点距门限（鼠标路径不经过）。
+  const penStage1 = useRef<Pt | null>(null);
+  const penStage2 = useRef<Pt | null>(null);
   const penLast = useRef<Pt | null>(null);
   const penT = useRef(0);
 
@@ -46,7 +47,7 @@ export function WhiteboardScene({ active }: SceneProps) {
       notify(sample.command === 'pen' ? '数字手势 · 已切换为画笔，捏合继续书写。' : '数字手势 · 已切换为橡皮，捏合移动即可擦除。');
       return;
     }
-    if (sample.phase === 'cancel') { penPt.current = null; penLast.current = null; penT.current = 0; emitDrag('cancel', undefined, 'hand'); return; }
+    if (sample.phase === 'cancel') { penStage1.current = null; penStage2.current = null; penLast.current = null; penT.current = 0; emitDrag('cancel', undefined, 'hand'); return; }
     const px = sample.x * window.innerWidth, py = sample.y * window.innerHeight;
     if (sample.phase === 'start') {
       // 空格落笔产生的 start 未经壳的按钮检查，这里补上：指向按钮时空格起笔仍是点击。
@@ -60,22 +61,24 @@ export function WhiteboardScene({ active }: SceneProps) {
     if (sample.phase === 'start') {
       if (rect && px >= rect.left - 12 && px <= rect.right + 12 && py >= rect.top - 20 && py <= rect.bottom + 20) {
         const start = { x: Math.max(0, Math.min(1, (px - rect.left) / rect.width)), y: Math.max(0, Math.min(1, (py - rect.top) / rect.height)) };
-        penPt.current = null; penLast.current = start; penT.current = 0;   // 起笔直通，滤波从零状态开始
+        penStage1.current = null; penStage2.current = null; penLast.current = start; penT.current = 0;   // 起笔直通，滤波从零状态开始
         emitDrag('start', start, 'hand');
       }
       return;
     }
-    if (drag.current?.scene === 'whiteboard' && sample.phase === 'end') { penPt.current = null; penLast.current = null; penT.current = 0; emitDrag('end', undefined, 'hand'); return; }
+    if (drag.current?.scene === 'whiteboard' && sample.phase === 'end') { penStage1.current = null; penStage2.current = null; penLast.current = null; penT.current = 0; emitDrag('end', undefined, 'hand'); return; }
     if (drag.current?.scene === 'whiteboard' && sample.pinching && rect) {
       const target = { x: Math.max(0, Math.min(1, (px - rect.left) / rect.width)), y: Math.max(0, Math.min(1, (py - rect.top) / rect.height)) };
       const now = performance.now();
       const dt = penT.current ? (now - penT.current) / 1000 : 0.024;
       penT.current = now;
-      const p = stabilizePoint(penPt.current, target, dt);
-      penPt.current = p;
-      if (!penLast.current || moved(penLast.current, p) >= JITTER_GATE) {
-        penLast.current = p;
-        emitDrag('update', p, 'hand');
+      // 两级级联：同一速度度量驱动两级截止频率，滚降斜率翻倍，手抖抑制 ~93%。
+      const p1 = stabilizePoint(penStage1.current, target, dt);
+      const p2 = stabilizePoint(penStage2.current, p1, dt);
+      penStage1.current = p1; penStage2.current = p2;
+      if (!penLast.current || moved(penLast.current, p2) >= JITTER_GATE) {
+        penLast.current = p2;
+        emitDrag('update', p2, 'hand');
       }
     }
   });
@@ -94,7 +97,12 @@ export function WhiteboardScene({ active }: SceneProps) {
       if (e.phase === 'end' && drag.current?.scene === 'whiteboard') drag.current = null;
       return;
     }
-    if (e.intent === 'undo') { cancelOperation(); setStrokes(v => v.slice(0, -1)); }
+    // 书写中撤销：先丢弃未完成的这一笔就算撤销成功；不能再多删一笔已完成的（旧逻辑两步各删一笔）。
+    if (e.intent === 'undo') {
+      const inStroke = drag.current?.scene === 'whiteboard';
+      cancelOperation();
+      if (!inStroke) setStrokes(v => v.slice(0, -1));
+    }
   }), [color, width, tool]);
 
   // 空格落笔：按住空格 = 捏合；失焦自动抬笔。
@@ -161,10 +169,15 @@ export function WhiteboardScene({ active }: SceneProps) {
     </div>
     <p className="help">{penInput === 'space' ? '伸出食指移动，按住空格落笔，松开空格抬笔。' : '捏合落笔，张开两指抬笔移位，再捏合开始下一笔。'} 橡皮擦使用同样的落笔方式。工具手势：比“2”保持约 0.6 秒切换画笔，比“3”切换橡皮。</p>
     <canvas ref={canvas} width={1200} height={650} aria-label="绘图白板"
-      onPointerDown={e => { try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* 合成事件没有活动指针，忽略 */ } emitDrag('start', pointer(e)); }}
-      onPointerMove={e => { if (drag.current?.scene === 'whiteboard') emitDrag('update', pointer(e)); }}
-      onPointerUp={() => emitDrag('end')}
-      onPointerCancel={() => emitDrag('cancel')} />
+      onPointerDown={e => {
+        // 只认主指针的左键/触点：第二根手指、右键与中键都不得重新起笔或混进同一笔迹。
+        if (e.button !== 0 || e.isPrimary === false) return;
+        try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* 合成事件没有活动指针，忽略 */ }
+        emitDrag('start', pointer(e));
+      }}
+      onPointerMove={e => { if (e.isPrimary !== false && drag.current?.scene === 'whiteboard') emitDrag('update', pointer(e)); }}
+      onPointerUp={e => { if (e.isPrimary !== false) emitDrag('end'); }}
+      onPointerCancel={e => { if (e.isPrimary !== false) emitDrag('cancel'); }} />
     <p className="help">松开提交笔迹；追踪丢失将取消本次未完成笔迹。切换页面后保留已完成内容。</p>
   </section>;
 }

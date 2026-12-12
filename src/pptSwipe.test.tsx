@@ -120,6 +120,20 @@ describe('课件激光笔手势', () => {
     act(() => hand.emit!({ x: .5, y: .5, phase: 'update', pinching: false, command: 'laser' }));
     expect(laser.className).not.toContain('selected');
   });
+
+  it('比“2”不会被当成向左挥手：指令采样不带位置（x、y 恒为 0），不得进入挥手检测', async () => {
+    render(<App />);
+    fireEvent.click([...document.querySelectorAll('nav button')].find(b => b.textContent?.includes('课件'))!);
+    fireEvent.click(screen.getByRole('button', { name: /下一页/ }));
+    await waitFor(() => expect(page()).toContain('2 / 3'));
+    // 手停在画面上部（比“2”的自然位置）后保持约 0.6 秒触发指令——修复前这一跳会被判成“向左挥”
+    await wave(0.45, 0.45, { steps: 3, gap: 35, y0: 0.12, y1: 0.12 });
+    act(() => hand.emit!({ x: 0, y: 0, phase: 'update', pinching: false, command: 'laser' }));
+    expect(screen.getByRole('button', { name: '激光笔' }).className).toContain('selected');
+    await sleep(900);
+    expect(page()).toContain('2 / 3');
+    expect(notice()).not.toContain('向左挥手');
+  });
 });
 
 describe('白板手势工具切换', () => {

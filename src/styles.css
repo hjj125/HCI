@@ -5,10 +5,11 @@
 .laser-dot{position:fixed;width:16px;height:16px;border-radius:50%;background:#ff3b30;border:2px solid #ffd7d4;box-shadow:0 0 18px 6px #ff3b3088,0 0 3px #fff;pointer-events:none;z-index:999;transform:translate(-50%,-50%)}
 .compare{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:10px}.compare .mini-section{height:90px}.compare p{grid-column:1/-1}
 
-.physics-panel canvas{width:100%;height:460px;background:#0c1727;border:1px solid #26394f;border-radius:10px;margin-top:16px;touch-action:none;display:block}
+.physics-panel canvas{width:100%;height:auto;background:#0c1727;border:1px solid #26394f;border-radius:10px;margin-top:16px;touch-action:none;display:block}
 .compare polyline{fill:none;stroke:#29b99f;stroke-width:.3;vector-effect:non-scaling-stroke}
 .geo-host{position:relative;height:520px;border-radius:10px;overflow:hidden;margin-top:14px;background:#050914;border:1px solid #1d2f47;touch-action:none}
 .geo-host canvas{display:block}
+.gl-fallback{position:absolute;inset:0;display:grid;place-items:center;margin:0;padding:16px;text-align:center;color:#c9d6ea;font-size:14px;line-height:1.6;pointer-events:none;z-index:2}
 .globe-overlay{position:absolute;inset:14px;background:rgba(8,16,30,.93);border:1px solid #2a4360;border-radius:12px;padding:18px 20px;overflow:auto;z-index:3}
 .globe-overlay h3{margin:0 0 6px;font-size:18px;color:#8ff0dc}
 .globe-overlay h4{margin:12px 0 4px;font-size:13px;color:#f4c784}

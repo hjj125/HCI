@@ -17,6 +17,9 @@ export type PoseSample = { landmarks: { x: number; y: number; z: number; visibil
 export type AppServices = {
   notify: (message: string) => void;
   cancelHand: () => void;
+  /** 场景内的“开启摄像头”入口（如 BloomVerse 开场邀请）：直接复用平台的手部识别开关。
+   *  返回 false 表示摄像头已开启或正在启用（本次没有发起新请求）。 */
+  startHand: () => boolean;
   registerPolicy: (scene: SceneId, handler: ((sample: HandSample) => void) | null) => void;
   /** 场景级语音策略：全局短语未命中的识别原文转交激活场景解释；返回 true 表示已消费。 */
   registerVoicePolicy: (scene: SceneId, handler: ((text: string) => boolean) | null) => void;
@@ -27,6 +30,14 @@ export type AppServices = {
   registerAgentPolicy: (scene: SceneId, adapter: SceneAgentAdapter | null) => void;
   /** TTS 播报期间暂停语音识别（防喇叭回听造成自激循环），ms 后自动恢复。 */
   pauseRecognition: (ms: number) => void;
+  /** 语音专属功能（背诵、听写）开工前确保识别可用：未开启则自动开启（点“开始背诵”即明确要用麦克风）。
+   *  浏览器不支持语音识别时由平台提示并返回 false，调用方不得因此抛错。 */
+  ensureVoice: () => boolean;
+  /** 场景主动请求灵犀演示（语音直通等入口）：与规则触发的演示走同一通道——记入 agent·run、占用演示态、可被取消。
+   *  返回是否受理：灵犀关闭或正在演示时拒绝，调用方应提示学生。 */
+  requestAgentDemo: (scene: SceneId, script: string, param?: string) => 'started' | 'busy' | 'off' | 'unavailable';
+  /** 学生要求灵犀停手（语音“停下”等入口）：中止进行中的演示与思考。 */
+  cancelAgentDemo: () => void;
   drag: MutableRefObject<DragSession>;
   /** 共享摄像头画面（手部与姿态识别共用的 <video> 元素）。 */
   handVideo: RefObject<HTMLVideoElement | null>;
@@ -101,6 +112,7 @@ export function useSceneAgent(scene: SceneId, adapter: SceneAgentAdapter) {
   useEffect(() => {
     registerAgentPolicy(scene, {
       run: (script, param, say) => latest.current.run(script, param, say),
+      matchDemo: text => latest.current.matchDemo?.(text) ?? null,
       disturb: () => latest.current.disturb?.(),
       cancel: () => latest.current.cancel(),
     });

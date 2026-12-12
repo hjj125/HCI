@@ -84,9 +84,10 @@ function moleculePlan(p: AgentPerception): AgentPlan | null {
     }
     return null;
   }
-  // 2) 任务 B 久攻不下 → 提议演示（需学生确认，演示会先清空画布）。
+  // 2) 任务 B 久攻不下（停手 20 秒仍没达成）→ 提议演示（需学生确认，演示会先清空画布）。
+  //    没有这道空闲门控时，学生刚进任务 2 秒就会被提议“清空重搭”，正动手时也会被打断。
   const construct = asObj(s.construct);
-  if (!completed && task === 'B' && construct && !(asBool(construct.satisfied) ?? false)) {
+  if (!completed && task === 'B' && construct && !(asBool(construct.satisfied) ?? false) && p.idleMs > 20_000) {
     const target = asStr(construct.target) ?? '';
     const meta = MOLECULE_TARGETS[target];
     if (meta) return {
@@ -163,13 +164,15 @@ function functionsPlan(p: AgentPerception): AgentPlan | null {
   const completed = asBool(s.completed) ?? false;
   const task = asStr(s.task);
   const strokes = asNum(s.strokes) ?? 0;
+  const rejectStreak = asNum(s.rejectStreak) ?? 0;
   // 1) 连续画不出 → 给绘制要领（拒识的最常见原因是幅度不足或中途停顿）。
+  //    以“连续两笔被拒识”为准：早先认出过一笔、之后连着画坏两笔，同样是画不出。
   const lastFit = asObj(s.lastFit);
-  if (!completed && strokes >= 2 && !lastFit)
+  if (!completed && (rejectStreak >= 2 || (strokes >= 2 && !lastFit)))
     return { key: 'functions-advise', say: `已经画了 ${strokes} 笔还没识别出来。要点：从画布最左一路扫到最右，高度变化至少占画布的一成，中途不要停顿或折返。`, steps: [] };
-  // 2) 任务 B 久攻不下 → 点出最近一笔与目标的差距，并提议"看灵犀改一笔"。
+  // 2) 任务 B 久攻不下（画过至少两笔、停手 15 秒仍不达标）→ 点出最近一笔与目标的差距，并提议"看灵犀改一笔"。
   const construct = asObj(s.construct);
-  if (!completed && task === 'B' && construct && !(asBool(construct.satisfied) ?? false) && strokes >= 2) {
+  if (!completed && task === 'B' && construct && !(asBool(construct.satisfied) ?? false) && strokes >= 2 && p.idleMs > 15_000) {
     const target = asStr(construct.target) ?? '';
     const lastFit = asObj(s.lastFit);
     const fam = lastFit ? FUNCTION_FAMILY_ZH[asStr(lastFit.family) ?? ''] ?? null : null;

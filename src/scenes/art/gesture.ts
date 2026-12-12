@@ -24,6 +24,8 @@ export type DriveState = {
   spinTarget: number;
   /** 双手花海。 */
   sea: boolean;
+  /** 花海被语音/面板锁定：单手或丢手时也不收起，直到再次切换（手势双手花海不受它影响）。 */
+  seaHold: boolean;
   seaRadius: number;
   /** 平滑后的主手掌心（镜像归一化屏幕坐标）。 */
   handX: number;
@@ -65,7 +67,7 @@ export const GESTURE_TUNING = {
 export class GestureEngine {
   private state_: DriveState = {
     present: false, handCount: 0, bloomTarget: 0, scaleTarget: 1, spinTarget: 0,
-    sea: false, seaRadius: 1, handX: 0.5, handY: 0.5, gesture: 'idle', stormQueue: [],
+    sea: false, seaHold: false, seaRadius: 1, handX: 0.5, handY: 0.5, gesture: 'idle', stormQueue: [],
   };
   private primarySide: 0 | 1 = 0;       // 主手粘滞
   private spread = 0;
@@ -79,6 +81,7 @@ export class GestureEngine {
   private pinching = false;
   private pinchBloom = 0;
   private lastScale = 1;
+  private trackedPrev = false;            // 上一帧是否在追踪：入场/丢失后重新入场时重置速度基线
 
   /** 当前驾驶状态（与引擎内部对象同一引用，随 update 就地更新）。 */
   get state(): DriveState {
@@ -103,8 +106,16 @@ export class GestureEngine {
       } else this.primarySide = 0;
       const lm = hands[this.primarySide];
       const palm = palmCenter(lm);
-      s.handX += (palm.x - s.handX) * T.palmSmooth;
-      s.handY += (palm.y - s.handY) * T.palmSmooth;
+      if (!this.trackedPrev) {
+        // 入场（或丢失后重新入场）：掌心直接对齐、速度清零——否则平滑值从旧位置“追赶”过来，
+        // 这段追赶位移会被算成一次快速横移，花在入画瞬间猛转一下甚至误触风暴。
+        s.handX = palm.x; s.handY = palm.y; this.prevPalmX = palm.x;
+        this.vx = 0; this.waveFastSince = null;
+      } else {
+        s.handX += (palm.x - s.handX) * T.palmSmooth;
+        s.handY += (palm.y - s.handY) * T.palmSmooth;
+      }
+      this.trackedPrev = true;
       s.handCount = hands.length;
 
       // C 旋转：横移速度（带惯性与衰减）。
@@ -144,7 +155,7 @@ export class GestureEngine {
       // F 花海：双手同时张开，掌距控制扩散半径。
       const second = hands.length > 1 ? hands[1 - this.primarySide] : null;
       const seaOn = !!second && spreadOf(second) > T.seaSpread && this.spread > T.seaSpread;
-      s.sea = seaOn;
+      s.sea = seaOn || s.seaHold;
       if (seaOn && second) {
         const d = Math.hypot(palm.x - palmCenter(second).x, palm.y - palmCenter(second).y);
         const k = clamp((d - T.seaNear) / (T.seaFar - T.seaNear), 0, 1);
@@ -152,12 +163,13 @@ export class GestureEngine {
       }
     } else if (now - this.lastSeen > T.lostGraceMs) {
       // 手丢失：自然过渡到空闲呼吸（不跳变）。
-      s.present = false; s.handCount = 0; s.sea = false;
+      s.present = false; s.handCount = 0; s.sea = s.seaHold;
       s.bloomTarget += (T.idleBloom - s.bloomTarget) * 0.04;
       s.spinTarget += (T.idleSpin - s.spinTarget) * 0.02;
       s.scaleTarget += (1 - s.scaleTarget) * 0.02;
       s.gesture = 'idle';
       this.pinching = false; this.pinchSince = null; this.waveFastSince = null;
+      this.trackedPrev = false;
       return s;
     }
     s.present = !!tracked;

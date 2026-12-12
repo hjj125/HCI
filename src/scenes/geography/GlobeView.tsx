@@ -1,5 +1,6 @@
 import { forwardRef, useEffect, useImperativeHandle, useRef, type RefObject } from 'react';
 import * as THREE from 'three';
+import { showGlFallback } from '../glFallback';
 import { latLonToVector3, vector3ToLatLon, type RegionFeature } from './geoMath';
 import { ZONE_ORDER, type Zone } from './solarMath';
 
@@ -24,7 +25,7 @@ type Props = {
   graticule: boolean;
   /** 昼夜模式：昼面贴图与夜面城市灯光按太阳方向混合，晨昏线实时可见。 */
   night?: boolean;
-  /** 世界坐标系太阳方向（单位向量）；night 模式下驱动昼夜分界。 */
+  /** 地球坐标系（随地球一起转）的太阳方向（单位向量，见 solarMath.sunVector）；night 模式下驱动昼夜分界。 */
   sunDirection?: [number, number, number] | null;
   /** 五带可视化：纬度带着色 overlay + 回归线/极圈分界纬线（五带与四季实验用，默认关闭）。 */
   zones?: boolean;
@@ -32,6 +33,8 @@ type Props = {
   subsolarMarker?: { lat: number; lon: number } | null;
   /** 语音点名高亮某一带（ZONE_ORDER 中的名称）。 */
   highlightZone?: Zone | null;
+  /** 宿主场景是否激活：隐藏时停掉渲染循环（三个地理实验共用本组件且常驻挂载，不门控就是三份 60fps 空转）。 */
+  active: boolean;
 };
 
 /**
@@ -40,13 +43,14 @@ type Props = {
  * 地理学科的两个实验（找国家、晨昏线）共用本组件。
  */
 export const GlobeView = forwardRef<GlobeHandle, Props>(function GlobeView(
-  { hostRef, features, selected, graticule, night = false, sunDirection = null, zones = false, subsolarMarker = null, highlightZone = null }, ref,
+  { hostRef, features, selected, graticule, night = false, sunDirection = null, zones = false, subsolarMarker = null, highlightZone = null, active }, ref,
 ) {
   // 惯性旋转状态（组件内部）：挥手冲量、张掌刹车、捏合冻结都经由 handle 方法驱动。
   const spinVel = useRef(0);
   const pitchVel = useRef(0);
   const braking = useRef(false);
   const fly = useRef<null | { t0: number; fromY: number; toY: number; fromX: number; toX: number; fromZ: number; toZ: number }>(null);
+  const activeRef = useRef(active); activeRef.current = active;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const world = useRef<any>(null);
 
@@ -98,7 +102,7 @@ export const GlobeView = forwardRef<GlobeHandle, Props>(function GlobeView(
     const el = hostRef.current; if (!el) return;
     let renderer: THREE.WebGLRenderer;
     try { renderer = new THREE.WebGLRenderer({ antialias: true }); }
-    catch { el.textContent = 'WebGL 不可用，请启用硬件加速。任务面板仍可使用。'; return; }
+    catch { showGlFallback(el, 'WebGL 不可用，请启用硬件加速。任务面板仍可使用。'); return; }
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     el.appendChild(renderer.domElement);
     const scene = new THREE.Scene();
@@ -109,7 +113,9 @@ export const GlobeView = forwardRef<GlobeHandle, Props>(function GlobeView(
     const sun = new THREE.DirectionalLight(0xfff4e0, 1.15); sun.position.set(5, 2, 4); scene.add(sun);
     const loader = new THREE.TextureLoader();
     const earthGroup = new THREE.Group(); scene.add(earthGroup);
-    // 昼夜 shader：世界空间法线与太阳方向点积决定昼/夜贴图混合，晨昏线自然呈现。
+    // 昼夜 shader：物体空间法线（随地球一起转）与太阳方向点积决定昼/夜贴图混合，晨昏线自然呈现。
+    // 法线必须取物体空间：sunDir 是地球坐标系下的直射点方向；若用世界空间法线，地球一转
+    // 晨昏线就钉在屏幕上不动，夜面灯光与贴图、选中高亮、面板判定全部对不上。
     const nightMaterial = new THREE.ShaderMaterial({
       uniforms: {
         dayMap: { value: loader.load('/assets/earth_atmos_2048.jpg') },
@@ -117,15 +123,15 @@ export const GlobeView = forwardRef<GlobeHandle, Props>(function GlobeView(
         sunDir: { value: new THREE.Vector3(1, 0, 0) },
       },
       vertexShader: [
-        'varying vec3 vWorldNormal; varying vec2 vUv;',
-        'void main(){ vUv = uv; vWorldNormal = normalize(mat3(modelMatrix) * normal);',
+        'varying vec3 vObjNormal; varying vec2 vUv;',
+        'void main(){ vUv = uv; vObjNormal = normal;',
         '  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
       ].join('\n'),
       fragmentShader: [
         'uniform sampler2D dayMap; uniform sampler2D nightMap; uniform vec3 sunDir;',
-        'varying vec3 vWorldNormal; varying vec2 vUv;',
+        'varying vec3 vObjNormal; varying vec2 vUv;',
         'void main(){',
-        '  float d = dot(normalize(vWorldNormal), normalize(sunDir));',
+        '  float d = dot(normalize(vObjNormal), normalize(sunDir));',
         '  float dayMix = smoothstep(-0.12, 0.12, d);',
         '  vec3 day = texture2D(dayMap, vUv).rgb;',
         '  vec3 nightLights = texture2D(nightMap, vUv).rgb * 1.5;',
@@ -208,9 +214,10 @@ export const GlobeView = forwardRef<GlobeHandle, Props>(function GlobeView(
     subsolar.visible = false; earthGroup.add(subsolar);
     const resize = () => { const w = el.clientWidth, h = el.clientHeight; renderer.setSize(w, h); camera.aspect = h ? w / h : 1; camera.updateProjectionMatrix(); };
     const observer = new ResizeObserver(resize); observer.observe(el); resize();
-    let frame = 0, prev = performance.now();
+    let frame = 0, prev = performance.now(), running = false;
     const easeOutCubic = (t: number) => 1 - Math.pow(1 - t, 3);
     const tick = () => {
+      if (!running) return;
       frame = requestAnimationFrame(tick);
       const now = performance.now(), dt = Math.min((now - prev) / 1000, 0.05); prev = now;
       clouds.rotation.y += 0.0004;
@@ -233,11 +240,20 @@ export const GlobeView = forwardRef<GlobeHandle, Props>(function GlobeView(
       braking.current = false;
       renderer.render(scene, camera);
     };
-    tick();
-    world.current = { scene, camera, renderer, earthGroup, earth, marker, highlight, borders, observer, nightMaterial, zoneGroup, zoneMaterial, subsolar };
-    return () => { cancelAnimationFrame(frame); observer.disconnect(); renderer.dispose(); renderer.domElement.remove(); world.current = null; };
+    // 渲染循环随宿主场景激活启停：隐藏时一帧都不画；重新可见时先量尺寸、重置计时（避免一帧大 dt）。
+    const start = () => { if (running) return; running = true; prev = performance.now(); resize(); frame = requestAnimationFrame(tick); };
+    const stop = () => { running = false; cancelAnimationFrame(frame); };
+    world.current = { scene, camera, renderer, earthGroup, earth, marker, highlight, borders, observer, nightMaterial, zoneGroup, zoneMaterial, subsolar, start, stop };
+    if (activeRef.current) start();
+    return () => { stop(); observer.disconnect(); renderer.dispose(); renderer.domElement.remove(); world.current = null; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  useEffect(() => {
+    if (!active) return;
+    world.current?.start();
+    return () => world.current?.stop();
+  }, [active]);
 
   // 太阳方向 → shader uniform。
   useEffect(() => {

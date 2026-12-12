@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
 import { bus } from '../../core/interaction';
+import { useWheel } from '../../core/useWheel';
 import type { SceneProps } from '../types';
 import { speak, useScenePolicy, useSceneSnapshot, useSceneVoicePolicy, useServices } from '../../core/services';
 import { findRegion, type RegionFeature } from './geoMath';
+import { aimToCanvas } from './aim';
 import { loadWorld, regionName, cardFor, CLUES, computeCentroids, matchCountry } from './regionData';
-import { resolveCapital, type Capital } from './capitals';
+import { resolveCapital } from './capitals';
 import { SwipeDetector, VerticalSwipeDetector } from '../slides/pptGesture';
 import { streamRegionChat, type ChatMessage } from './llm';
 import { GlobeView, type GlobeHandle } from './GlobeView';
@@ -62,12 +64,15 @@ export function GeographyScene({ active }: SceneProps) {
   }, [notify]);
 
   // 选择：屏幕点 → 射线 → 球面 → 经纬度 → 区域（判定复用已测试的 findRegion）。
+  // 手势瞄准点的窗口→画布换算见 aim.ts（三个地球实验共用）。
   const selectAt = (nx: number, ny: number) => {
     const picked = globe.current?.pickAt(nx, ny);
     const f = picked ? findRegion(live.current.features ?? [], picked.lon, picked.lat) : null;
     if (!picked) { notify('未指向地球，请对准球体再选择。'); return; }
-    if (!f) { setSelected({ name: 'ocean', zh: '海洋', lat: picked.lat, lon: picked.lon, continent: '—' }); setGlobeMarker(null); setCapitalInfo(null); notify(`选中海洋（${picked.lat.toFixed(1)}°, ${picked.lon.toFixed(1)}°）。请选择陆地区域。`); return; }
+    if (!f) { setSelected({ name: 'ocean', zh: '海洋', lat: picked.lat, lon: picked.lon, continent: '—' }); clearCapital(); notify(`选中海洋（${picked.lat.toFixed(1)}°, ${picked.lon.toFixed(1)}°）。请选择陆地区域。`); return; }
+    // 换了国家：上一个国家的首都标记与首都信息立刻清掉——查不到新首都（离线/AI 未配置）时它们不会残留。
     setSelected({ name: f.properties.NAME, zh: regionName(f), lat: picked.lat, lon: picked.lon, continent: f.properties.CONTINENT ?? '—' });
+    clearCapital();
     notify(`已选中 ${regionName(f)}（${picked.lat.toFixed(1)}°, ${picked.lon.toFixed(1)}°）。`);
     void placeCapitalMarker(regionName(f), f.properties.NAME, f.properties.CONTINENT ?? '—');
   };
@@ -85,6 +90,8 @@ export function GeographyScene({ active }: SceneProps) {
     // 黄色标记落在首都（内置表/缓存/DeepSeek 兜底）；飞行先到国家质心看全貌。
     const continent = live.current.features?.find(f => f.properties.NAME === hit.name)?.properties.CONTINENT ?? '—';
     setSelected({ name: hit.name, zh: hit.zh, lat: c.lat, lon: c.lon, continent });
+    // 与点选路径一致：先清掉上一个国家的首都标记，再查新国家的首都。
+    clearCapital();
     notify(`语音定位 · ${hit.zh}（${c.lat.toFixed(0)}°, ${c.lon.toFixed(0)}°）`);
     void placeCapitalMarker(hit.zh, hit.name, continent);
     const now = performance.now();
@@ -99,6 +106,9 @@ export function GeographyScene({ active }: SceneProps) {
   // 手势策略（统一交互，无模式切换）：挥动=惯性旋转；捏合拖动=直接旋转；捏合点击=选中；张掌悬停=刹车；双手张合=缩放。
   useScenePolicy('geography', sample => {
     if (sample.phase === 'cancel') { drag.current = null; swipe.current.reset(); swipeV.current.reset(); twoHandsDist.current = null; palmHold.current = null; swipeGraceUntil.current = 0; pinchAnchor.current = null; pinchSince.current = 0; holdFired.current = false; globe.current?.freezeInertia(); return; }
+    // 区域详情浮层打开时，手势不再操作它背后的地球（鼠标路径已由 .globe-overlay 判定拦下，手势路径同理）。
+    // 浮层里的按钮仍可捏合点击：那条路在壳里先于场景策略处理。
+    if (live.current.regionView) { swipe.current.reset(); swipeV.current.reset(); return; }
     // 捏合开始即冻结惯性：捏合意味着精确定位，残余滑行会让选中的国家“跑掉”。
     if (sample.phase === 'start') {
       globe.current?.freezeInertia();
@@ -113,7 +123,10 @@ export function GeographyScene({ active }: SceneProps) {
       // 点击判定：捏合期间几乎没移动 → 选中国家；选点用捏合前的指向位置。
       if (!holdFired.current && drag.current?.scene === 'geography' && pinchAnchor.current) {
         const moved = Math.hypot(sample.x - pinchAnchor.current.x, sample.y - pinchAnchor.current.y);
-        if (moved < 0.05) selectAt(lastAim.current.x, lastAim.current.y);
+        if (moved < 0.05) {
+          const aim = aimToCanvas(host.current, lastAim.current.x, lastAim.current.y);
+          selectAt(aim.x, aim.y);
+        }
       }
       drag.current = null; pinchAnchor.current = null; pinchSince.current = 0; holdFired.current = false;
       return;
@@ -153,7 +166,8 @@ export function GeographyScene({ active }: SceneProps) {
         Math.hypot(sample.x - pinchAnchor.current.x, sample.y - pinchAnchor.current.y) < 0.05 &&
         performance.now() - pinchSince.current > 700) {
       holdFired.current = true;
-      selectAt(lastAim.current.x, lastAim.current.y);
+      const aim = aimToCanvas(host.current, lastAim.current.x, lastAim.current.y);
+      selectAt(aim.x, aim.y);
       setRegionView(true);
       notify('捏合长按 · 已进入区域详情（Esc 或“返回地球”退出）');
     }
@@ -172,12 +186,17 @@ export function GeographyScene({ active }: SceneProps) {
     capitalReq.current = name;
     const r = await resolveCapital(zh, name, () => setAsking(zh));
     setAsking(null);
-    if (!r || capitalReq.current !== name) return; // 已被更新的定位请求取代
+    if (capitalReq.current !== name) return; // 已被更新的定位请求取代
+    // 查不到（内置表未收录且 AI 未配置/未响应）：不清空提示条，在②面板里如实说明——不影响选国与资料卡。
+    if (!r) { setCapitalMiss(zh); return; }
+    setCapitalMiss(null);
     setGlobeMarker({ name, lat: r.capital.lat, lon: r.capital.lon });
     setCapitalInfo({ name, zh: r.capital.zh, lat: r.capital.lat, lon: r.capital.lon, continent, source: r.source });
   };
   const [globeMarker, setGlobeMarker] = useState<{ name: string; lat: number; lon: number } | null>(null);
   const [capitalInfo, setCapitalInfo] = useState<(Selection & { source: string }) | null>(null);
+  const [capitalMiss, setCapitalMiss] = useState<string | null>(null);
+  const clearCapital = () => { capitalReq.current = null; setGlobeMarker(null); setCapitalInfo(null); setCapitalMiss(null); };
 
   // 鼠标：拖动旋转；单击选中；滚轮缩放。
   const pointerState = useRef<{ down: boolean; moved: number; x: number; y: number }>({ down: false, moved: 0, x: 0, y: 0 });
@@ -192,8 +211,9 @@ export function GeographyScene({ active }: SceneProps) {
     if (e.intent === 'hint') setHint(v => Math.min(2, v + 1));
     if (e.intent === 'reset') {
       // 任务切换按钮会先 setTask 再 emit reset：这里不重置 task，只清作答状态。
-      setSelected(null); setRegionView(false); setAnswerState('none'); setAnswerRegion(''); setGlobeMarker(null); setCapitalInfo(null);
-      setExplanation(''); setCompleted(false); setHint(0); setStarted(Date.now()); setChat([]); setChatView(false); setInput(''); setStreaming(false); capitalReq.current = null;
+      abortChat(); capitalReq.current = null;
+      setSelected(null); setRegionView(false); setAnswerState('none'); setAnswerRegion(''); setGlobeMarker(null); setCapitalInfo(null); setCapitalMiss(null);
+      setExplanation(''); setCompleted(false); setHint(0); setStarted(Date.now()); setChat([]); setChatView(false); setInput(''); setStreaming(false);
     }
     if (e.intent === 'predict') {
       const ok = selected?.name === clue.target;
@@ -212,12 +232,12 @@ export function GeographyScene({ active }: SceneProps) {
     return () => clearInterval(timer);
   }, [active, completed]);
 
-  // Esc 在区域视图中返回地球
+  // Esc 在区域视图中返回地球。平台处理 Esc 前会先广播 ee:escape：这里 preventDefault 表示“本次 Esc 已被场景用掉”，
+  // 平台因此不再关闭摄像头——手势用户退出详情时不会连带丢掉追踪。
   useEffect(() => {
-    if (!active || !regionView) return;
-    const handler = (e: KeyboardEvent) => { if (e.key === 'Escape') setRegionView(false); };
-    window.addEventListener('keydown', handler);
-    return () => window.removeEventListener('keydown', handler);
+    const handler = (e: Event) => { if (active && regionView) { e.preventDefault(); setRegionView(false); } };
+    window.addEventListener('ee:escape', handler);
+    return () => window.removeEventListener('ee:escape', handler);
   }, [active, regionView]);
 
   useSceneSnapshot('geography', () => ({
@@ -229,17 +249,26 @@ export function GeographyScene({ active }: SceneProps) {
   }));
 
   const card = selected ? cardFor({ properties: { NAME: selected.name, CONTINENT: selected.continent }, geometry: { type: 'Polygon', coordinates: [] } }) : null;
+  // 进行中的 AI 回答流：换国家 / 重置时中止（旧国家的回答不得继续追加到新对话的最后一条上）。
+  const chatCtl = useRef<AbortController | null>(null);
+  const abortChat = () => { chatCtl.current?.abort(); chatCtl.current = null; };
   // AI 对话：发送一条消息并流式接收回复（打字机效果）。
   const send = async (text: string) => {
     const t = text.trim();
     if (!selected || !t) return;
     if (streaming) { notify('AI 正在回复中，请等当前回答完成后再继续提问。'); return; }
+    abortChat();
+    const ctl = new AbortController();
+    chatCtl.current = ctl;
     const history = [...chat, { role: 'user' as const, content: t }];
     setChat(m => [...m, { role: 'user', content: t }, { role: 'assistant', content: '' }]);
     setStreaming(true);
     const result = await streamRegionChat(selected.zh, selected.continent, history, d => {
+      if (ctl.signal.aborted) return;   // 已被换国家/重置中止
       setChat(m => m.map((msg, i) => (i === m.length - 1 ? { ...msg, content: msg.content + d } : msg)));
-    });
+    }, ctl.signal);
+    if (chatCtl.current !== ctl) return;   // 这一轮已被更新的请求取代：不碰新对话的任何状态
+    chatCtl.current = null;
     setStreaming(false);
     if (result === 'unconfigured') {
       setChat(m => m.map((msg, i) => (i === m.length - 1 ? { ...msg, content: '（AI 服务未配置：请在项目根目录 .env 填入 DEEPSEEK_API_KEY 并重启服务。可先查看“资料卡”。）' } : msg)));
@@ -248,8 +277,15 @@ export function GeographyScene({ active }: SceneProps) {
       setChat(m => m.map((msg, i) => (i === m.length - 1 && !msg.content ? { ...msg, content: '（生成失败，请稍后重试；可先查看“资料卡”。）' } : msg)));
     }
   };
-  useEffect(() => { chatScroll.current?.scrollTo({ top: chatScroll.current.scrollHeight }); }, [chat]);
-  useEffect(() => { setChat([]); setChatView(false); setInput(''); setStreaming(false); }, [selected?.name]);
+  useEffect(() => { chatScroll.current?.scrollTo?.({ top: chatScroll.current.scrollHeight }); }, [chat]);
+  // 换国家：清空对话并中止上一轮回答。
+  useEffect(() => { abortChat(); setChat([]); setChatView(false); setInput(''); setStreaming(false); }, [selected?.name]);
+
+  // 滚轮缩放：React 的 onWheel 是被动监听，preventDefault 不生效，改用非被动监听接管。
+  useWheel(host, (deltaY, event) => {
+    if ((event.target as HTMLElement).closest('.globe-overlay')) return; // 浮层滚动（如聊天列表）不缩放地球
+    globe.current?.zoom(deltaY > 0 ? 0.2 : -0.2);
+  }, active);
 
   return <section className="panel geo-panel" hidden={!active}>
     <div className="task-head">
@@ -288,12 +324,8 @@ export function GeographyScene({ active }: SceneProps) {
         if (!s.down) return; // 浮层按钮点击冒泡的 pointerup，与画布操作无关
         s.down = false;
         if (s.moved < 0.02) { const p = canvasPos(e); selectAt(p.x, p.y); }
-      }}
-      onWheel={e => {
-        if ((e.target as HTMLElement).closest('.globe-overlay')) return; // 浮层滚动（如聊天列表）不缩放地球
-        e.preventDefault(); globe.current?.zoom(e.deltaY > 0 ? 0.2 : -0.2);
       }}>
-      <GlobeView hostRef={host} ref={globe} features={features} selected={globeMarker ?? selected} graticule={graticule} />
+      <GlobeView hostRef={host} ref={globe} features={features} selected={globeMarker ?? selected} graticule={graticule} active={active} />
       {asking && <div className="ai-asking" role="status">正在询问 AI · {asking} 的首都…</div>}
       {regionView && selected && <div className="globe-overlay">
         <div className="overlay-head">
@@ -347,6 +379,7 @@ export function GeographyScene({ active }: SceneProps) {
         <div className="big-number">{selected ? selected.lat.toFixed(0) : '—'}<small>° 纬度</small></div>
         <p>{selected ? `经度 ${selected.lon.toFixed(1)}° · ${selected.continent}` : '旋转地球，点选区域可读出经纬度；语音“定位+国名”可飞行定位。'}</p>
         {capitalInfo && <p className="help">★ 首都：{capitalInfo.zh}（{capitalInfo.lat.toFixed(1)}°, {capitalInfo.lon.toFixed(1)}°）{capitalInfo.source === 'ai' ? ' · AI 提供' : ''}</p>}
+        {capitalMiss && <p className="help">★ 首都坐标暂缺（{capitalMiss}）：内置表未收录，AI 未配置或未响应——不影响选国与资料卡。</p>}
         <p className="help">区域判定：Natural Earth 离线边界 + 点在多边形确定性计算（国家级精度）；不依赖任何在线地图服务。</p>
       </div>
       <div className="panel hint">

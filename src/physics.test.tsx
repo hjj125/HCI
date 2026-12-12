@@ -54,7 +54,7 @@ describe('物理 · 力与运动场景', () => {
     render(<App />);
     navPhysics();
     const c = screen.getByLabelText('力与运动仿真视图');
-    const mk = (type: string, x: number, y: number) => new PointerEvent(type, { bubbles: true, cancelable: true, clientX: x, clientY: y, pointerId: 1 });
+    const mk = (type: string, x: number, y: number) => new PointerEvent(type, { bubbles: true, cancelable: true, clientX: x, clientY: y, pointerId: 1, isPrimary: true });
     // 默认力为 0，箭头头部就在物体（画布内部约 178,280）旁；从这里拖出。
     fireEvent(c, mk('pointerdown', 180, 280));
     fireEvent(c, mk('pointermove', 460, 130));

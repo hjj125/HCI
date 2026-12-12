@@ -27,7 +27,11 @@ export function GeometryScene({ active }: SceneProps) {
   const valid = section.kind === 'polygon' && !section.coincident, count = section.points.length;
   const faces = valid ? section.faces.map(i => faceNames[i]) : [];
   const newFaces = faces.filter(f => !lastFaces.includes(f));
-  useEffect(() => { setLastFaces(faces); }, [faces.join(',')]);
+  // “▲ 新加入”的对照基准是上一次操作结束时的面集：每次渲染都跟着更新的话，标记只活一帧。
+  // 基准由 drag end / 预设 / 重置主动提交（当前值用 ref 取，避免订阅里读到旧闭包）。
+  const stateRef = useRef({ az, el, offset, faces });
+  stateRef.current = { az, el, offset, faces };
+  const commitFaces = () => setLastFaces(stateRef.current.faces);
 
   const emit = (intent: Parameters<typeof bus.emit>[0]['intent'], value?: string, source: Parameters<typeof bus.emit>[0]['source'] = 'mouse') =>
     bus.emit({ scene: 'geometry', source, intent, phase: 'end', value });
@@ -77,8 +81,12 @@ export function GeometryScene({ active }: SceneProps) {
       if (e.phase === 'end') {
         // 初始参数先取出再进更新器：更新器延迟执行时 drag.current 已被置空（回归修复）。
         const initial = drag.current?.scene === 'geometry' ? drag.current.initial : undefined;
-        if (initial) setHistory(v => [...v, initial as { az: number; el: number; offset: number }].slice(-30));
+        const now = stateRef.current;
+        // 参数没变（只是点了一下滑块/画布）不入撤销栈：否则“撤销操作”会变成按了没反应的空操作。
+        const changed = !!initial && (initial.az !== now.az || initial.el !== now.el || initial.offset !== now.offset);
+        if (initial && changed) setHistory(v => [...v, initial as { az: number; el: number; offset: number }].slice(-30));
         drag.current = null;
+        commitFaces();
         return;
       }
       return;
@@ -94,8 +102,7 @@ export function GeometryScene({ active }: SceneProps) {
       cancelOperation(); setAz(45); setEl(35.264); setOffset(0); setPrediction(''); setSubmitted(false); setHint(0);
       setCompleted(false); setExplanation(''); setSnapshots([]); setLastFaces([]); setHistory([]); setStarted(Date.now());
       return;
-    }
-    if (e.intent === 'predict') { setSubmitted(true); notify('预测已记录。现在可以移动切面，并比较预测与观察。'); }
+    }    if (e.intent === 'predict') { setSubmitted(true); notify('预测已记录。现在可以移动切面，并比较预测与观察。'); }
     if (e.intent === 'hint') setHint(v => Math.min(3, v + 1));
     if (e.intent === 'submit') { setCompleted(true); notify(`任务已完成，用时 ${Math.round((Date.now() - started) / 1000)} 秒。可导出过程记录。`); }
   }), [az, el, offset, operation, history, started]);
@@ -115,8 +122,11 @@ export function GeometryScene({ active }: SceneProps) {
   }));
 
   const preset = (a: number, e2: number, d: number) => {
-    cancelOperation(); setHistory(v => [...v, { az, el, offset }].slice(-30));
+    cancelOperation();
+    const now = stateRef.current;
+    if (now.az !== a || now.el !== e2 || now.offset !== d) setHistory(v => [...v, { az: now.az, el: now.el, offset: now.offset }].slice(-30));
     setAz(a); setEl(e2); setOffset(d); setCompleted(false);
+    commitFaces();
   };
   const range = {
     min: operation === 'position' ? -1.8 : operation === 'azimuth' ? 0 : -80,
@@ -158,7 +168,7 @@ export function GeometryScene({ active }: SceneProps) {
         onPointerUp={() => bus.emit({ scene: 'geometry', source: 'mouse', intent: 'drag', phase: 'end' })}
         onPointerCancel={() => bus.emit({ scene: 'geometry', source: 'mouse', intent: 'drag', phase: 'cancel' })} />
       <p className="help">{locked ? '先在右侧提交预测以解锁操作。' : '鼠标拖动滑块，或手势捏合三维视图/滑块区域后拖动；鼠标拖动三维背景可旋转观察视角。'}</p>
-      <CubeView normal={normal} offset={offset} section={section} hostRef={cubeHost} />
+      <CubeView normal={normal} offset={offset} section={section} hostRef={cubeHost} active={active} showSection={!locked} />
     </div>
     <aside className="side">
       <div className="panel prediction">
@@ -182,10 +192,16 @@ export function GeometryScene({ active }: SceneProps) {
       </div>
       <div className="panel result">
         <h3>② 实时观察 · 二维截面</h3>
-        <div className="big-number">{valid ? count : '—'}<small>{valid ? '条边' : '特殊状态'}</small></div>
-        <div className="mini-section">{section.kind === 'polygon' && <svg viewBox="-1.9 -1.9 3.8 3.8" aria-label="二维截面轮廓"><polygon points={section.flat.map(([x, y]) => `${x},${-y}`).join(' ')} /></svg>}</div>
-        <p>{section.coincident ? '切面与正方体表面重合，此状态不作为普通截面判题。' : section.kind === 'none' ? '当前切面未穿过正方体。' : section.kind === 'degenerate' ? '临界状态：截面退化为点或线段。' : '三维切面与二维轮廓使用同一计算结果。'}</p>
-        <p className="help">切面经过的面：{faces.length ? faces.map(f => newFaces.includes(f) ? `${f}▲` : f).join('、') : '—'}{newFaces.length ? '（▲ 新加入）' : ''}</p>
+        {/* 任务 A 提交预测前不显示边数与轮廓：题面问的就是这个。 */}
+        {locked ? <>
+          <div className="big-number">？<small>提交预测后揭晓</small></div>
+          <p>先在右侧选一个边数并提交预测，再揭晓真实截面——这样“预测与观察”才有对比。</p>
+        </> : <>
+          <div className="big-number">{valid ? count : '—'}<small>{valid ? '条边' : '特殊状态'}</small></div>
+          <div className="mini-section">{section.kind === 'polygon' && <svg viewBox="-1.9 -1.9 3.8 3.8" aria-label="二维截面轮廓"><polygon points={section.flat.map(([x, y]) => `${x},${-y}`).join(' ')} /></svg>}</div>
+          <p>{section.coincident ? '切面与正方体表面重合，此状态不作为普通截面判题。' : section.kind === 'none' ? '当前切面未穿过正方体。' : section.kind === 'degenerate' ? '临界状态：截面退化为点或线段。' : '三维切面与二维轮廓使用同一计算结果。'}</p>
+          <p className="help">切面经过的面：{faces.length ? faces.map(f => newFaces.includes(f) ? `${f}▲` : f).join('、') : '—'}{newFaces.length ? '（▲ 新加入）' : ''}</p>
+        </>}
       </div>
       <div className="panel hint">
         <h3>③ 提示与反思</h3>

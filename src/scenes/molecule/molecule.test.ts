@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { validateMolecule, molecularFormula, isomerDifferent, type Atom, type Bond } from './molecule';
+import { validateMolecule, molecularFormula, isomerDifferent, isCompleteMolecule, moleculeName, type Atom, type Bond } from './molecule';
 
 const mk = (spec: string): Atom[] => spec.split('').map((el, i) => ({ id: i + 1, el: el as Atom['el'] }));
 // mk('OH H') 风格不好用，直接手写原子表。
@@ -91,5 +91,46 @@ describe('分子搭建内核 · 同分异构判别', () => {
     expect(validateMolecule(atoms, ethanol).ok).toBe(true);
     expect(validateMolecule(atoms, ether).ok).toBe(true);
     expect(isomerDifferent(atoms, ethanol, atoms, ether)).toBe(true);
+  });
+});
+
+describe('完整分子判据与结构命名', () => {
+  const C4H10: Atom[] = [
+    { id: 1, el: 'C' }, { id: 2, el: 'C' }, { id: 3, el: 'C' }, { id: 4, el: 'C' },
+    ...Array.from({ length: 10 }, (_, i) => ({ id: 5 + i, el: 'H' as const })),
+  ];
+  const straight: Bond[] = [
+    { a: 1, b: 2, order: 1 }, { a: 2, b: 3, order: 1 }, { a: 3, b: 4, order: 1 },
+    { a: 1, b: 5, order: 1 }, { a: 1, b: 6, order: 1 }, { a: 1, b: 7, order: 1 },
+    { a: 2, b: 8, order: 1 }, { a: 2, b: 9, order: 1 },
+    { a: 3, b: 10, order: 1 }, { a: 3, b: 11, order: 1 },
+    { a: 4, b: 12, order: 1 }, { a: 4, b: 13, order: 1 }, { a: 4, b: 14, order: 1 },
+  ];
+  const branched: Bond[] = [
+    { a: 1, b: 2, order: 1 }, { a: 1, b: 3, order: 1 }, { a: 1, b: 4, order: 1 }, { a: 1, b: 5, order: 1 },
+    { a: 2, b: 6, order: 1 }, { a: 2, b: 7, order: 1 }, { a: 2, b: 8, order: 1 },
+    { a: 3, b: 9, order: 1 }, { a: 3, b: 10, order: 1 }, { a: 3, b: 11, order: 1 },
+    { a: 4, b: 12, order: 1 }, { a: 4, b: 13, order: 1 }, { a: 4, b: 14, order: 1 },
+  ];
+  const o2: Atom[] = [{ id: 1, el: 'O' }, { id: 2, el: 'O' }];
+
+  it('isCompleteMolecule：合法但没连满的不算完整（O–O 单键、O–C–O 单键都不是目标分子）', () => {
+    expect(isCompleteMolecule(o2, [{ a: 1, b: 2, order: 1 }])).toBe(false);   // 合法、连通，但氧各余 1 个价键
+    expect(isCompleteMolecule(o2, [{ a: 1, b: 2, order: 2 }])).toBe(true);    // O=O
+    const co2: Atom[] = [{ id: 1, el: 'C' }, { id: 2, el: 'O' }, { id: 3, el: 'O' }];
+    expect(isCompleteMolecule(co2, [{ a: 1, b: 2, order: 1 }, { a: 1, b: 3, order: 1 }])).toBe(false);
+    expect(isCompleteMolecule(co2, [{ a: 1, b: 2, order: 2 }, { a: 1, b: 3, order: 2 }])).toBe(true);
+    expect(isCompleteMolecule(C4H10, [])).toBe(false);                        // 碎片
+    expect(isCompleteMolecule(C4H10, straight)).toBe(true);
+    expect(isCompleteMolecule([], [])).toBe(false);                           // 空画布
+  });
+
+  it('moleculeName：正丁烷/异丁烷按碳骨架区分；不完整的分子不命名', () => {
+    expect(moleculeName(C4H10, straight)).toBe('正丁烷');
+    expect(moleculeName(C4H10, branched)).toBe('异丁烷（2-甲基丙烷）');
+    expect(moleculeName(C4H10, [])).toBeNull();
+    expect(moleculeName(C4H10, straight.slice(0, 12))).toBeNull();            // 少一根键 = 没连完
+    expect(moleculeName(o2, [{ a: 1, b: 2, order: 2 }])).toBe('氧气');
+    expect(moleculeName([{ id: 1, el: 'O' }, { id: 2, el: 'H' }, { id: 3, el: 'H' }], [{ a: 1, b: 2, order: 1 }, { a: 1, b: 3, order: 1 }])).toBe('水');
   });
 });

@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { bus } from '../../core/interaction';
+import { useWheel } from '../../core/useWheel';
 import type { SceneProps } from '../types';
-import { speak, useSceneAgent, useScenePolicy, useSceneSnapshot, useSceneVoicePolicy, useServices } from '../../core/services';
+import { useSceneAgent, useScenePolicy, useSceneSnapshot, useSceneVoicePolicy, useServices } from '../../core/services';
 import { sleep } from '../../core/agent/scheduler';
 import { SwipeDetector } from '../slides/pptGesture';
 import { PotteryView, type PotteryHandle } from './PotteryView';
@@ -67,9 +68,14 @@ function ProfileEditor({ profile, onChange }: { profile: Profile; onChange: (p: 
     return { x: (e.clientX - r.left) * (W / r.width), y: (e.clientY - r.top) * (H / r.height) };
   };
   return <canvas ref={ref} width={W} height={H} className="profile-editor" aria-label="轮廓编辑器"
-    onPointerDown={e => { const p = local(e); drag.current = nearest(p.x, p.y); }}
+    onPointerDown={e => {
+      drag.current = nearest(local(e).x, local(e).y);
+      // 捕获指针：拖出画布再松手也能收到 up，不会出现“手已松开、控制点还跟着鼠标走”。
+      if (drag.current != null) { try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* 合成事件没有活动指针 */ } }
+    }}
     onPointerMove={e => {
       const i = drag.current; if (i == null) return;
+      if (e.pointerType === 'mouse' && e.buttons === 0) { drag.current = null; return; }   // 松键发生在画布外且未被捕获
       const p = local(e);
       const next = profile.map((q, k) => k === i ? {
         y: Math.max(0.02, Math.min(1.2, (H - hTop - p.y) / hScale)),
@@ -83,7 +89,7 @@ function ProfileEditor({ profile, onChange }: { profile: Profile; onChange: (p: 
 
 /** 美术实验一 · 陶艺工坊：手势拉坯塑形 + 对称纹样彩绘（虚拟陶轮）。 */
 export function PotteryScene({ active }: SceneProps) {
-  const { notify, pauseRecognition } = useServices();
+  const { notify, requestAgentDemo, cancelAgentDemo } = useServices();
   const [task, setTask] = useState<Task>('free');
   const [mode, setMode] = useState<Mode>('throw');
   const [profile, setProfile] = useState<Profile>(defaultProfile);
@@ -140,27 +146,31 @@ export function PotteryScene({ active }: SceneProps) {
     tex.current = c;
   }, []);
 
-  const clearPaint = () => {
+  const [paintV, setPaintV] = useState(0);
+  const clearPaint = (quiet = false) => {
     const ctx = tex.current?.getContext('2d'); if (!ctx) return;
     ctx.fillStyle = `rgb(${BASE_CLAY[0]},${BASE_CLAY[1]},${BASE_CLAY[2]})`; ctx.fillRect(0, 0, TEX_W, TEX_H);
-    paintVersion.current++; setPaintV(v => v + 1); setCoverage(0); usedGlazes.current.clear(); setUsedGlazeCount(0);
-    notify('彩绘已清除，回到素坯。');
+    paintVersion.current++; setPaintV(v => v + 1); setCoverage(0);
+    usedGlazes.current.clear(); setUsedGlazeCount(0);
+    symUsedRef.current = 1; setSymUsed(1);   // 对称档位用过的记录随画面一起清零，任务 C 才会重新判定
+    if (!quiet) notify('彩绘已清除，回到素坯。');
   };
 
-  const stampAt = (uv: TexPoint) => {
+  /** 落一个釉点。画布左右边缘在陶坯上是同一条接缝：两侧各补画一次，跨缝的笔画才不断开。 */
+  const dot = (ctx: CanvasRenderingContext2D, u: number, v: number, radius: number) => {
+    const x = u * TEX_W, y = (1 - v) * TEX_H;
+    for (const dx of [0, -TEX_W, TEX_W]) { ctx.beginPath(); ctx.arc(x + dx, y, radius, 0, Math.PI * 2); ctx.fill(); }
+  };
+  const paintStroke = (from: TexPoint | null, to: TexPoint) => {
     const ctx = tex.current?.getContext('2d'); if (!ctx) return;
-    const glaze = GLAZES[glazeIdx];
-    ctx.fillStyle = glaze.rgb;
     const radius = BRUSH_PX[brush - 1];
-    const stamps = symmetricStamps([uv], symmetry);
-    for (const s of stamps) {
-      ctx.beginPath(); ctx.arc(s.u * TEX_W, (1 - s.v) * TEX_H, radius, 0, Math.PI * 2); ctx.fill();
-    }
-    usedGlazes.current.add(glaze.name); setUsedGlazeCount(usedGlazes.current.size);
+    ctx.fillStyle = GLAZES[glazeIdx].rgb;
+    for (const s of symmetricStamps(from ? strokeSegments(from, to, radius / (TEX_W * 0.5)) : [to], symmetry)) dot(ctx, s.u, s.v, radius);
+    usedGlazes.current.add(GLAZES[glazeIdx].name); setUsedGlazeCount(usedGlazes.current.size);
     symUsedRef.current = Math.max(symUsedRef.current, symmetry); setSymUsed(symUsedRef.current);
+    lastUV.current = to;
     paintVersion.current++; setPaintV(v => v + 1);
   };
-  const [paintV, setPaintV] = useState(0);
 
   const endStroke = () => {
     lastUV.current = null;
@@ -170,8 +180,8 @@ export function PotteryScene({ active }: SceneProps) {
 
   // 灵犀适配器：修坯（fix-shape）——检测到任务 B 造型不达标时，从当前轮廓向目标轮廓插值动画。
   const fixCancel = useRef(false);
-  const runShapeFix = async () => {
-    if (bTarget.check(metrics)) { notify('当前造型已经达标——不用修。'); return; }
+  const runShapeFix = async (say: (text: string) => void = notify) => {
+    if (bTarget.check(metrics)) { say('当前造型已经达标——不用修。'); return; }
     fixCancel.current = false;
     const kind = bTarget.zh.includes('瓶') ? 'taller-thinner' as const : 'flatter-wider' as const;
     const from = profile;
@@ -184,12 +194,19 @@ export function PotteryScene({ active }: SceneProps) {
     }
     setProfile(to);
     const m = potMetrics(to);
-    notify(bTarget.check(m)
+    say(bTarget.check(m)
       ? `修好了！「${bTarget.zh}」达成——长宽比 ${m.aspect.toFixed(2)}。摸摸看器壁的变化。`
       : `修到接近了（长宽比 ${m.aspect.toFixed(2)}）——剩下的微妙手感留给你，双手捏合继续调。`);
   };
   useSceneAgent('art-pottery', {
-    run: async script => { if (script === 'fix-shape') await runShapeFix(); },
+    run: async (script, param, say) => {
+      if (script !== 'fix-shape') return;
+      const voice = say ?? notify; // 灵犀的声音：气泡打字机 + TTS；缺省回退顶部通知
+      if (param) voice(param);     // 开口前的招呼
+      await runShapeFix(voice);
+    },
+    // 打字请求（“帮我修坯”）与语音共用同一组词：大模型未配置时也能办成事。
+    matchDemo: text => (/修坯|帮我修/.test(text) ? { script: 'fix-shape', announce: '好——看灵犀把坯修到目标造型。' } : null),
     cancel: () => { fixCancel.current = true; },
   });
 
@@ -232,34 +249,28 @@ export function PotteryScene({ active }: SceneProps) {
   const paintAt = (nx: number, ny: number, isStart: boolean) => {
     const hit = view.current?.pick(nx, ny);
     if (!hit || !hit.onClay) { lastUV.current = null; return; }   // 没碰到泥不落笔
-    if (isStart || !lastUV.current) { lastUV.current = hit; stampAt(hit); return; }
-    const stamps = strokeSegments(lastUV.current, hit, BRUSH_PX[brush - 1] / (TEX_W * 0.5));
-    for (const s of symmetricStamps(stamps, symmetry)) {
-      const ctx = tex.current?.getContext('2d'); if (!ctx) return;
-      ctx.fillStyle = GLAZES[glazeIdx].rgb;
-      ctx.beginPath(); ctx.arc(s.u * TEX_W, (1 - s.v) * TEX_H, BRUSH_PX[brush - 1], 0, Math.PI * 2); ctx.fill();
-    }
-    usedGlazes.current.add(GLAZES[glazeIdx].name); setUsedGlazeCount(usedGlazes.current.size);
-    symUsedRef.current = Math.max(symUsedRef.current, symmetry); setSymUsed(symUsedRef.current);
-    lastUV.current = hit;
-    paintVersion.current++; setPaintV(v => v + 1);
+    paintStroke(isStart ? null : lastUV.current, hit);
   };
 
   const canvasPos = (e: React.PointerEvent) => {
     const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
     return { x: (e.clientX - r.left) / r.width, y: (e.clientY - r.top) / r.height };
   };
+  /** 鼠标操作也算“有新操作”：否则纯鼠标塑形/彩绘 60 秒后会被误判为停留而弹提示。 */
+  const touch = () => { lastActivity.current = Date.now(); };
 
   // 手势策略：彩绘=捏合落笔移动；拉坯=双手整体变形，单手捏泥；挥手=转轮加速。
   useScenePolicy('art-pottery', sample => {
     lastActivity.current = Date.now();
-    if (sample.phase === 'cancel') { anchors.current = null; lastUV.current = null; swipe.current.reset(); return; }
+    // 追踪丢失：进行中的彩绘笔画要在这里收尾，否则覆盖率停留在旧值，直到下一次落笔才更新。
+    if (sample.phase === 'cancel') { anchors.current = null; if (mode === 'paint') endStroke(); else lastUV.current = null; swipe.current.reset(); return; }
     const inCanvas = true; // 画布占主区，采样统一进入；误触由阈值与模式门控约束
     void inCanvas;
     if (mode === 'paint') {
       if (sample.phase === 'start') { const r = host.current?.getBoundingClientRect(); if (r) paintAt((sample.x * window.innerWidth - r.left) / r.width, (sample.y * window.innerHeight - r.top) / r.height, true); return; }
       if (sample.phase === 'update' && sample.pinching && lastUV.current) { const r = host.current?.getBoundingClientRect(); if (r) paintAt((sample.x * window.innerWidth - r.left) / r.width, (sample.y * window.innerHeight - r.top) / r.height, false); return; }
       if (sample.phase === 'end') { endStroke(); return; }
+      return;   // 彩绘是慢轮：张开的手在画面里移动不加速转轮，免得笔迹被甩花
     }
     if (mode === 'throw') {
       if (sample.phase === 'start' && sample.pinching) { applyThrow(sample.x, sample.y, sample.hands, true); return; }
@@ -284,17 +295,32 @@ export function PotteryScene({ active }: SceneProps) {
   // 场景级语音：整体变形口令、模式与釉色。
   useSceneVoicePolicy('art-pottery', text => {
     const t = text.replace(/\s/g, '');
-    const act = (msg: string, fn: () => void) => { fn(); notify(`语音 · ${msg}`); return true; };
+    const act = (msg: string, fn: () => void) => { touch(); fn(); notify(`语音 · ${msg}`); return true; };
+    if (/停下|停手|别动|停止演示/.test(t)) { cancelAgentDemo(); notify('语音 · 灵犀已停手。'); return true; }
     if (t.includes('拉长') || t.includes('变高')) return act('拉长', () => setProfile(p => smoothProfile(stretchProfile(p, 1.12), 1)));
     if (t.includes('压缩') || t.includes('变矮')) return act('压缩', () => setProfile(p => smoothProfile(stretchProfile(p, 0.89), 1)));
     if (t.includes('变胖') || t.includes('变粗')) return act('变胖', () => setProfile(p => smoothProfile(scaleRadius(p, 1.12), 1)));
     if (t.includes('变瘦') || t.includes('变细')) return act('变瘦', () => setProfile(p => smoothProfile(scaleRadius(p, 0.89), 1)));
-    if (t.includes('修坯') || t.includes('帮我修')) { notify('语音 · 灵犀修坯'); void runShapeFix(); return true; }
-    if (t.includes('清除彩绘')) return act('清除彩绘', clearPaint);
-    if (t.includes('彩绘') || t.includes('上釉')) { setMode('paint'); return act('切换到彩绘', () => { }); }
-    if (t.includes('拉坯') || t.includes('塑形')) { setMode('throw'); return act('切换到拉坯', () => { }); }
+    if (t.includes('修坯') || t.includes('帮我修')) {
+      // 与灵犀自己发起的修坯走同一条通道：占用演示态、可被“停下”中止。
+      const r = requestAgentDemo('art-pottery', 'fix-shape', '好——看灵犀把坯修到目标造型。');
+      notify(r === 'started' ? '语音 · 灵犀修坯'
+        : r === 'busy' ? '灵犀正在演示——等它做完，或说“停下”再试。'
+          : r === 'off' ? '灵犀已关闭：点右上角开启后再说“修坯”，也可以继续手动拉坯。'
+            : '灵犀暂时接不上修坯演示，请手动拉坯。');
+      return true;
+    }
+    if (t.includes('清除彩绘')) return act('清除彩绘', () => clearPaint());
+    // 先认釉色再认模式词：“用青花上釉”要同时选中青花并切到彩绘，而不是只切模式。
     const glaze = GLAZES.find(g => t.includes(g.name));
-    if (glaze) { setGlazeIdx(GLAZES.indexOf(glaze)); return act(`已选${glaze.name}釉`, () => { }); }
+    const toPaint = t.includes('彩绘') || t.includes('上釉');
+    if (glaze) {
+      setGlazeIdx(GLAZES.indexOf(glaze));
+      if (toPaint) setMode('paint');
+      return act(`已选${glaze.name}釉${toPaint ? '，切换到彩绘' : ''}`, () => { });
+    }
+    if (toPaint) { setMode('paint'); return act('切换到彩绘', () => { }); }
+    if (t.includes('拉坯') || t.includes('塑形')) { setMode('throw'); return act('切换到拉坯', () => { }); }
     return false;
   });
 
@@ -304,6 +330,8 @@ export function PotteryScene({ active }: SceneProps) {
     if (e.intent === 'hint') setHint(v => Math.min(2, v + 1));
     if (e.intent === 'reset') {
       setProfile(defaultProfile()); setPred(''); setVerdictA(null); setExplanation(''); setCompleted(false); setHint(0); setStartedAt(Date.now());
+      // 任务 C 的达成条件全在画面上：重置就得从素坯重新画，不能带着旧覆盖率直接提交。
+      if (task === 'C') clearPaint(true);
     }
     if (e.intent === 'predict' && task === 'A') {
       const ok = pred === 0;   // 真实拉坯规律：向上提拉 → 器壁变高变薄
@@ -348,6 +376,8 @@ export function PotteryScene({ active }: SceneProps) {
     view.current?.exportGLB().then(blob => { downloadBlob(blob, '陶艺作品.glb'); notify('3D 模型已导出（GLB，含彩绘贴图）。'); })
       .catch(() => notify('3D 模型导出失败——请确认三维视图已加载。'));
   };
+  // 滚轮缩放：React 的 onWheel 是被动监听，preventDefault 不生效，改用非被动监听接管。
+  useWheel(host, deltaY => view.current?.zoom(deltaY > 0 ? 0.2 : -0.2));
 
   const HINTS: Record<Task, string[]> = {
     free: ['单手捏合后左右移动=在对应高度收放器壁；双手捏合同向上下=拉长/压缩。', '切换到彩绘模式，捏合落笔在陶坯上上釉。', '挥手可以让陶轮加速。'],
@@ -356,7 +386,7 @@ export function PotteryScene({ active }: SceneProps) {
     C: ['先在工具栏选一种对称（如 4 重），画一条弧线会自动复制成对称纹样。', '换第二种釉色继续装饰，满足“两种釉色”。', '对称与重复是传统纹样（如青花缠枝）的基本骨架。'],
   };
 
-  return <section className="panel" hidden={!active}>
+  return <section className="panel" hidden={!active} onPointerDownCapture={touch} onInputCapture={touch}>
     <div className="task-head">
       <div><div className="eyebrow">美术 · 陶艺</div><h2>陶艺工坊</h2></div>
       <button onClick={() => emit('reset')}>重置任务</button>
@@ -365,7 +395,7 @@ export function PotteryScene({ active }: SceneProps) {
       <button className={task === 'free' ? 'selected' : ''} onClick={() => { setTask('free'); emit('reset'); }}>演示模式</button>
       <button className={task === 'A' ? 'selected' : ''} onClick={() => { setTask('A'); emit('reset'); }}>任务 A · 拉坯规律</button>
       <button className={task === 'B' ? 'selected' : ''} onClick={() => { setTask('B'); emit('reset'); setBIndex(0); }}>任务 B · 造型挑战</button>
-      <button className={task === 'C' ? 'selected' : ''} onClick={() => { setTask('C'); emit('reset'); setMode('paint'); }}>任务 C · 对称纹样彩绘</button>
+      <button className={task === 'C' ? 'selected' : ''} onClick={() => { setTask('C'); clearPaint(true); emit('reset'); setMode('paint'); }}>任务 C · 对称纹样彩绘</button>
     </div>
     <div className="task-card">{task === 'free'
       ? '拉坯：单手捏合后左右移动=在对应高度收放器壁；双手捏合同向上下=拉长/压缩、张合=胖瘦。切到彩绘模式，捏合落笔即可上釉，支持对称纹样。'
@@ -381,7 +411,7 @@ export function PotteryScene({ active }: SceneProps) {
         {GLAZES.map((g, i) => <button key={g.name} className={glazeIdx === i ? 'selected' : ''} style={{ padding: '7px 10px' }} onClick={() => setGlazeIdx(i)}>{g.name}</button>)}
         <span role="group" aria-label="笔刷"> {[1, 2, 3].map(b => <button key={b} className={brush === b ? 'selected' : ''} onClick={() => setBrush(b as 1 | 2 | 3)}>笔{b}</button>)} </span>
         <span role="group" aria-label="对称"> {[1, 2, 4, 8].map(n => <button key={n} className={symmetry === n ? 'selected' : ''} onClick={() => setSymmetry(n as 1 | 2 | 4 | 8)}>{n === 1 ? '自由' : `${n}重对称`}</button>)} </span>
-        <button onClick={clearPaint}>清除彩绘</button>
+        <button onClick={() => clearPaint()}>清除彩绘</button>
       </>}
       {mode === 'throw' && <>
         <span className="eyebrow" style={{ marginRight: 0 }}>高度 {metrics.height.toFixed(2)}</span>
@@ -389,18 +419,29 @@ export function PotteryScene({ active }: SceneProps) {
           onChange={e => { const target = Number(e.target.value); setProfile(p => stretchProfile(p, target / Math.max(potMetrics(p).height, 0.02))); }} style={{ width: 120 }} />
         <span className="eyebrow" style={{ marginRight: 0 }}>切割高度 {cutY.toFixed(2)}</span>
         <input aria-label="切割高度" type="range" min={0.1} max={1.1} step={0.05} value={cutY} onChange={e => setCutY(Number(e.target.value))} style={{ width: 120 }} />
-        <button onClick={() => { setProfile(p => clipProfile(p, cutY)); notify(`已沿高度 ${cutY.toFixed(2)} 水平切割。`); }}>执行切割</button>
+        <button onClick={() => {
+          const next = clipProfile(profile, cutY);
+          if (next === profile) { notify(`切割线在 ${cutY.toFixed(2)}，口沿之上割不到泥——把切割高度调低一点再切。`); return; }
+          setProfile(next); notify(`已沿高度 ${cutY.toFixed(2)} 水平切割。`);
+        }}>执行切割</button>
       </>}
       <button onClick={exportPhoto}>导出作品照</button>
       <button onClick={exportModel}>导出3D模型</button>
       <span className="help">{mode === 'paint' ? '捏合=落笔，转轮自动减速；对称档位会把笔画复制成环形纹样' : '单手捏合=捏泥塑形；双手捏合=整体拉长/胖瘦；鼠标可用下方轮廓编辑器'}</span>
     </div>
-    <div className="geo-host" ref={host} onWheel={e => { e.preventDefault(); view.current?.zoom(e.deltaY > 0 ? 0.2 : -0.2); }}
-      onPointerDown={e => { if (mode === 'paint') { const p = canvasPos(e); paintAt(p.x, p.y, true); } }}
-      onPointerMove={e => { if (mode === 'paint' && lastUV.current) { const p = canvasPos(e); paintAt(p.x, p.y, false); } }}
+    <div className="geo-host" ref={host}
+      onPointerDown={e => {
+        if (mode !== 'paint' || e.button !== 0) return;   // 只认左键/触点，右键菜单不落笔
+        try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* 合成事件没有活动指针 */ }
+        const p = canvasPos(e); paintAt(p.x, p.y, true);
+      }}
+      onPointerMove={e => {
+        // 必须按住左键才画：指针捕获保证移出画面后松键也能收到 up，悬停经过不会留下笔迹。
+        if (mode === 'paint' && (e.buttons & 1)) { const p = canvasPos(e); paintAt(p.x, p.y, false); }
+      }}
       onPointerUp={() => { if (mode === 'paint') endStroke(); }}
       onPointerCancel={() => { if (mode === 'paint') endStroke(); }}>
-      <PotteryView hostRef={host} ref={view} profile={profile} textureCanvas={tex.current} paintVersion={paintV} speed={wheelSpeed} />
+      <PotteryView hostRef={host} ref={view} active={active} profile={profile} textureCanvas={tex.current} paintVersion={paintV} speed={wheelSpeed} />
     </div>
     <aside className="side" style={{ marginTop: 16 }}>
       <div className="panel prediction">
@@ -413,8 +454,11 @@ export function PotteryScene({ active }: SceneProps) {
           <button className="primary" disabled={pred === '' || !!verdictA} onClick={() => emit('predict')}>提交预测</button>
           {verdictA !== null && <p className="notice">{verdictA ? '✓ 正确！现场双手向上提拉验证。' : '✗ 实际是「变高变薄」——现场验证。'}</p>}
         </> : task === 'B' ? <>
+          <div className="chips" role="group" aria-label="造型目标">
+            {B_TARGETS.map((t, i) => <button key={t.zh} className={bIndex === i ? 'selected' : ''} onClick={() => setBIndex(i)}>{t.zh}</button>)}
+          </div>
           <p>目标：<b>{bTarget.zh}</b></p>
-          <p className={bSatisfied ? 'notice' : 'help'}>{bSatisfied ? `✓ 达成！当前造型长宽比 ${metrics.aspect.toFixed(2)}。补充解释后提交。` : `当前长宽比 ${metrics.aspect.toFixed(2)}——继续调整。`}</p>
+          <p className={bSatisfied ? 'notice' : 'help'}>{bSatisfied ? `✓ 达成！当前造型长宽比 ${metrics.aspect.toFixed(2)}。补充解释后提交。` : `当前长宽比 ${metrics.aspect.toFixed(2)}——继续调整，或请灵犀帮你修坯。`}</p>
         </> : task === 'C' ? <>
           <p className="help">对称 {symUsed} 重 · 釉色 {usedGlazeCount} 种 · 覆盖率 {(coverage * 100).toFixed(1)}%</p>
           <p className={cSatisfied ? 'notice' : 'help'}>{cSatisfied ? '✓ 达成！纹样、釉色与覆盖率都达标。补充反思后提交。' : '需要：覆盖率 ≥6%、至少 2 种釉色、≥2 重对称。'}</p>

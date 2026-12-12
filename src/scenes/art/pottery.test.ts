@@ -16,7 +16,17 @@ describe('陶艺内核 · 塑形操作', () => {
     expect(stretched[stretched.length - 1].y).toBeCloseTo(Y_MAX, 9);  // 1.0×1.2=1.2 顶格
     const squashed = stretchProfile(defaultProfile(), 0.5);
     expect(squashed[squashed.length - 1].y).toBeCloseTo(0.5, 9);
-    expect(squashed[0].r).toBeCloseTo(0.55, 9);                        // 半径不变
+    expect(squashed[0].r).toBeCloseTo(0.55 / Math.sqrt(0.48 / 0.98), 9);   // 压矮 → 变粗（器底不随压缩下移，按实际高度比折算）
+  });
+  it('泥量守恒：拉高变薄、压矮变粗，体积不变（任务 A 的规律在模型里成立）', () => {
+    const base = potMetrics(defaultProfile()).volume;
+    for (const f of [0.6, 0.85, 1.15, 1.2]) {
+      const m = potMetrics(stretchProfile(defaultProfile(), f));
+      expect(m.volume / base).toBeCloseTo(1, 2);
+      // 拉得越高越瘦：长宽比按 k^1.5 增长（高度 ×k，最大半径 ×1/√k）
+      expect(m.aspect).toBeCloseTo(potMetrics(defaultProfile()).aspect * Math.pow(f, 1.5), 2);
+    }
+    expect(stretchProfile(defaultProfile(), 1.15)[0].r).toBeLessThan(0.55);
   });
   it('胖瘦：半径整体缩放且被钳位', () => {
     const fat = scaleRadius(defaultProfile(), 3);
@@ -63,10 +73,19 @@ describe('陶艺内核 · 度量与造型分类', () => {
     const cut = clipProfile(base, 0.6);
     expect(Math.max(...cut.map(p => p.y))).toBeCloseTo(0.6, 9);      // 顶被压平在切割高度
     expect(cut.every(p => p.y <= 0.6 + 1e-9)).toBe(true);
-    expect(cut.length).toBeLessThan(base.length);                    // 顶部点被移除
+    expect(cut).toHaveLength(base.length);                             // 切后重采样，捏塑粒度不变粗
     const mid = cut.find(p => Math.abs(p.y - 0.6) < 1e-9)!;
     expect(mid.r).toBeCloseTo(0.55, 6);                              // 圆柱在 0.6 处半径不变
     expect(clipProfile(base, 0.01).length).toBeGreaterThan(0);       // 极低切割仍保留底部
+  });
+  it('切割线高于口沿或低于器底：割不到泥，轮廓原样（不会凭空长高）', () => {
+    const base = defaultProfile();
+    expect(clipProfile(base, 1.1)).toEqual(base);                    // 口沿之上
+    expect(clipProfile(base, 1.0)).toEqual(base);                    // 恰在口沿
+    expect(clipProfile(base, 0.01)).toEqual(base);                   // 器底之下
+    const short = clipProfile(base, 0.5);
+    expect(Math.max(...short.map(p => p.y))).toBeCloseTo(0.5, 9);
+    expect(clipProfile(short, 0.8)).toEqual(short);                  // 已割矮的坯：旧逻辑会补一圈到 0.8
   });
 });
 
@@ -76,6 +95,16 @@ describe('陶艺内核 · 彩绘数学', () => {
     expect(stamps.length).toBe(5);
     expect(stamps[0].u).toBeCloseTo(0.12, 9);
     expect(stamps[4].u).toBeCloseTo(0.2, 9);
+  });
+  it('跨接缝的笔迹走最短方向，不会绕器身画出一整圈', () => {
+    const across = strokeSegments({ u: 0.98, v: 0.5 }, { u: 0.02, v: 0.5 }, 0.02);
+    expect(across.length).toBe(2);                                   // 只跨 0.04
+    expect(across[0].u).toBeCloseTo(0, 9);                           // 回绕到接缝另一侧
+    expect(across[1].u).toBeCloseTo(0.02, 9);
+    const back = strokeSegments({ u: 0.02, v: 0.5 }, { u: 0.98, v: 0.5 }, 0.02);
+    expect(back.length).toBe(2);
+    expect(back[0].u).toBeCloseTo(0, 9);                             // 反向：0.02 → 0(回绕) → 0.98
+    expect(back[1].u).toBeCloseTo(0.98, 9);
   });
   it('四重对称：每个点复制 4 份并均匀偏移', () => {
     const stamps = symmetricStamps([{ u: 0.1, v: 0.5 }], 4);

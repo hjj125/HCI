@@ -14,7 +14,8 @@ export function subsolarPoint(utcHours: number, dayOfYear = 80): Subsolar {
   return { lat: decl, lon };
 }
 
-/** 世界坐标系太阳方向（单位向量），驱动 GlobeView 的昼夜 shader。 */
+/** 太阳方向（单位向量，地球坐标系——随地球一起转），驱动 GlobeView 的昼夜 shader：
+ *  与 latLonToVector3 同一映射，所以着色器里要用物体空间法线与它点积。 */
 export function sunVector(utcHours: number, dayOfYear = 80): [number, number, number] {
   const s = subsolarPoint(utcHours, dayOfYear);
   return latLonToVector3(s.lat, s.lon, 1);
@@ -33,6 +34,14 @@ export function localTime(lon: number, utcHours: number): number {
   let t = (utcHours + lon / 15) % 24;
   if (t < 0) t += 24;
   return t;
+}
+
+/** 小时数 → "HH:MM"。按总分钟数四舍五入再拆分：分别取整小时、再对分钟位四舍五入会出现 "05:60"。 */
+export function fmtClock(hours: number): string {
+  let h = hours % 24;
+  if (h < 0) h += 24;
+  const total = Math.round(h * 60) % 1440;
+  return `${String(Math.floor(total / 60)).padStart(2, '0')}:${String(total % 60).padStart(2, '0')}`;
 }
 
 /* ===== 五带与四季实验扩展：五带划分、昼长、太阳高度角、影长 =====

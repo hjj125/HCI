@@ -16,9 +16,13 @@ export function defaultProfile(): Profile {
   return Array.from({ length: n }, (_, i) => ({ y: 0.02 + (i * (1.0 - 0.02)) / (n - 1), r: 0.55 }));
 }
 
-/** 拉长/压缩：整体高度缩放（底不动，y 钳位）。 */
+/** 拉长/压缩：整体高度缩放（底不动，y 钳位）。泥量守恒——高度乘 k 时半径乘 1/√k：
+ *  拉高必然变薄，与任务 A 要学生发现的规律一致。 */
 export function stretchProfile(profile: Profile, factor: number): Profile {
-  return profile.map(p => ({ y: clampY(p.y * factor), r: p.r }));
+  const minY = profile.reduce((m, p) => Math.min(m, p.y), Infinity), maxY = profile.reduce((m, p) => Math.max(m, p.y), 0);
+  // 口沿已顶到上限时再拉也拉不高：按实际拉到的高度折算，避免“没变高却变薄”。
+  const k = maxY > minY ? (clampY(maxY * factor) - clampY(minY * factor)) / (maxY - minY) : factor;
+  return profile.map(p => ({ y: clampY(p.y * factor), r: clampR(p.r / Math.sqrt(k)) }));
 }
 
 /** 胖瘦：整体半径缩放。 */
@@ -93,8 +97,12 @@ export type TexPoint = { u: number; v: number }; // u∈[0,1) 环向（接缝回
 
 /** 笔迹插值：从上一命中点到当前点，按 spacing 生成盖章点列（防快速移动断线）。 */
 export function strokeSegments(from: TexPoint, to: TexPoint, spacing: number): TexPoint[] {
-  const du = to.u - from.u, dv = to.v - from.v;
-  const steps = Math.max(1, Math.ceil(Math.hypot(du, dv) / Math.max(spacing, 1e-4)));
+  // 环向走接缝最短方向：0.98 → 0.02 只跨 0.04，而不是绕器身一整圈画出一条环带。
+  let du = to.u - from.u;
+  if (du > 0.5) du -= 1; else if (du < -0.5) du += 1;
+  const dv = to.v - from.v;
+  // 减去一个极小量：恰好整除时（0.04 / 0.02）不让浮点误差多插一个点。
+  const steps = Math.max(1, Math.ceil(Math.hypot(du, dv) / Math.max(spacing, 1e-4) - 1e-9));
   const out: TexPoint[] = [];
   for (let i = 1; i <= steps; i++) {
     out.push({ u: ((from.u + (du * i) / steps) % 1 + 1) % 1, v: from.v + (dv * i) / steps });
@@ -120,22 +128,36 @@ export function coverageRatio(data: Uint8ClampedArray, base: [number, number, nu
   return total ? painted / total : 0;
 }
 
-/** 素坯底色（RGB）。 */
+/** 沿高度等距重采样为 n 个控制点（线性插值；切割后控制点会变少，补回捏塑粒度）。 */
+export function resampleProfile(profile: Profile, n = 24): Profile {
+  const sorted = [...profile].sort((a, b) => a.y - b.y);
+  if (sorted.length < 2) return sorted;
+  const y0 = sorted[0].y, y1 = sorted[sorted.length - 1].y;
+  if (y1 - y0 < 1e-6) return sorted;
+  let k = 0;
+  return Array.from({ length: n }, (_, i) => {
+    const y = y0 + ((y1 - y0) * i) / (n - 1);
+    while (k < sorted.length - 2 && sorted[k + 1].y < y) k++;
+    const a = sorted[k], b = sorted[k + 1], t = b.y > a.y ? (y - a.y) / (b.y - a.y) : 0;
+    return { y, r: clampR(a.r + (b.r - a.r) * Math.min(1, Math.max(0, t))) };
+  });
+}
+
 /** 顶部切割（割泥线）：保留 yCut 以下的轮廓，切口压平为水平面。 */
 export function clipProfile(profile: Profile, yCut: number): Profile {
   const sorted = [...profile].sort((a, b) => a.y - b.y);
   const kept = sorted.filter(p => p.y <= yCut);
-  if (!kept.length) return sorted;
+  const rim = sorted[sorted.length - 1];
+  // 切线在器底以下或口沿以上：割不到泥，原样返回（不得凭空长高，也不能整件消失）。
+  if (!kept.length || !rim || yCut >= rim.y) return profile;
   const top = kept[kept.length - 1];
-  if (yCut > top.y) {
-    const idx = sorted.indexOf(top);
-    const next = sorted[idx + 1];
-    const rNext = next ? next.r : top.r;
-    const t = next && next.y !== top.y ? (yCut - top.y) / (next.y - top.y) : 0;
-    const rCut = top.r + (rNext - top.r) * Math.min(1, Math.max(0, t));
-    kept.push({ y: clampY(yCut), r: clampR(rCut) });
-  }
-  return kept;
+  const idx = sorted.indexOf(top);
+  const next = sorted[idx + 1];
+  const rNext = next ? next.r : top.r;
+  const t = next && next.y !== top.y ? (yCut - top.y) / (next.y - top.y) : 0;
+  const rCut = top.r + (rNext - top.r) * Math.min(1, Math.max(0, t));
+  kept.push({ y: clampY(yCut), r: clampR(rCut) });
+  return resampleProfile(kept);
 }
 
 /** 素坯底色（RGB，瓷白）。 */

@@ -1,16 +1,23 @@
 import { forwardRef, useEffect, useImperativeHandle, useRef, type RefObject } from 'react';
 import * as THREE from 'three';
+import { showGlFallback } from '../glFallback';
 import { SYNODIC_MONTH } from './moonMath';
 
 export type MoonHandle = { zoom(delta: number): void };
-type Props = { hostRef: RefObject<HTMLDivElement | null>; ageDays: number };
+type Props = {
+  hostRef: RefObject<HTMLDivElement | null>;
+  ageDays: number;
+  /** 宿主场景是否激活：隐藏时停掉渲染循环（场景常驻挂载，不门控就是后台 60fps 空转）。 */
+  active: boolean;
+};
 
 const ORBIT_R = 1.35;
 
 /** 月相仪三维视图：地球居中、月球绕转（距角 = 月龄/朔望月 × 360°，0° 朝太阳方向即新月）。
  *  方向光模拟太阳：月球的昼夜半球随公转自然呈现；相机俯视轨道面。 */
-export const MoonView = forwardRef<MoonHandle, Props>(function MoonView({ hostRef, ageDays }, ref) {
+export const MoonView = forwardRef<MoonHandle, Props>(function MoonView({ hostRef, ageDays, active }, ref) {
   const world = useRef<any>(null);
+  const activeRef = useRef(active); activeRef.current = active;
 
   useImperativeHandle(ref, () => ({
     zoom(delta: number) {
@@ -23,7 +30,7 @@ export const MoonView = forwardRef<MoonHandle, Props>(function MoonView({ hostRe
     const el = hostRef.current; if (!el) return;
     let renderer: THREE.WebGLRenderer;
     try { renderer = new THREE.WebGLRenderer({ antialias: true }); }
-    catch { el.textContent = 'WebGL 不可用，请启用硬件加速。任务面板仍可使用。'; return; }
+    catch { showGlFallback(el, 'WebGL 不可用，请启用硬件加速。任务面板仍可使用。'); return; }
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     el.appendChild(renderer.domElement);
     const scene = new THREE.Scene();
@@ -64,17 +71,26 @@ export const MoonView = forwardRef<MoonHandle, Props>(function MoonView({ hostRe
     scene.add(new THREE.Points(starGeo, new THREE.PointsMaterial({ color: 0xbfd4ff, size: 0.05, sizeAttenuation: true })));
     const resize = () => { const w = el.clientWidth, h = el.clientHeight; renderer.setSize(w, h); camera.aspect = h ? w / h : 1; camera.updateProjectionMatrix(); };
     const observer = new ResizeObserver(resize); observer.observe(el); resize();
-    let frame = 0;
+    let frame = 0, running = false;
     const tick = () => {
+      if (!running) return;
       frame = requestAnimationFrame(tick);
       earth.rotation.y += 0.0012;
       renderer.render(scene, camera);
     };
-    tick();
-    world.current = { camera, earth, moon, observer, renderer };
-    return () => { cancelAnimationFrame(frame); observer.disconnect(); renderer.dispose(); renderer.domElement.remove(); world.current = null; };
+    const start = () => { if (running) return; running = true; resize(); frame = requestAnimationFrame(tick); };
+    const stop = () => { running = false; cancelAnimationFrame(frame); };
+    world.current = { camera, earth, moon, observer, renderer, start, stop };
+    if (activeRef.current) start();
+    return () => { stop(); observer.disconnect(); renderer.dispose(); renderer.domElement.remove(); world.current = null; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  useEffect(() => {
+    if (!active) return;
+    world.current?.start();
+    return () => world.current?.stop();
+  }, [active]);
 
   // 月龄 → 月球公转位置（0° 距角 = 位于地球与太阳连线上 = 新月）。
   useEffect(() => {

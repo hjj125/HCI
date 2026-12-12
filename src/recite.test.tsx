@@ -36,20 +36,24 @@ describe('语文 · 古诗词背诵镜场景', () => {
     expect(screen.getByText(poemText(POEMS[0]))).toBeTruthy();
   });
 
-  it('任务 B：空背诵结束 → 完整度 0%，未达成前锁定提交', () => {
+  it('任务 B：一句都没识别到时不编造 0% 成绩，而是如实说明没采集到语音', () => {
     render(<App />);
     navRecite();
     fireEvent.click(screen.getByRole('button', { name: /任务 B/ }));
     const submit = screen.getByRole('button', { name: /提交观察解释/ }) as HTMLButtonElement;
     expect(submit.disabled).toBe(true);
+    const now = vi.spyOn(Date, 'now').mockReturnValue(1_000_000);
     fireEvent.click(screen.getByRole('button', { name: '开始背诵' }));
+    now.mockReturnValue(1_002_000);                       // 双击保护窗口 500ms
     fireEvent.click(screen.getByRole('button', { name: '结束背诵' }));
-    expect(screen.getAllByText(/0%/).length).toBeGreaterThanOrEqual(1);   // jsdom 无语音 → 空转写
-    expect(screen.getByText(/未达 90%/)).toBeTruthy();
+    // 修复前：空转写给出“完整度 0%——不匹配的字可能同音”，把“麦克风没在工作”说成“背错了”
+    expect(document.querySelector('div[role="status"].help')?.textContent).toContain('没有采集到语音');
+    expect(screen.queryByText(/未达 90%/)).toBeNull();
+    expect(screen.queryByRole('button', { name: /保存本次结果/ })).toBeNull();
     expect((screen.getByRole('button', { name: /提交观察解释/ }) as HTMLButtonElement).disabled).toBe(true);
   });
 
-  it('任务 A：开始听写出现上句提示；任务 C：背诵后保存、错字本计数', () => {
+  it('任务 A：开始听写出现上句提示；任务 C 未达成前锁定提交', () => {
     render(<App />);
     navRecite();
     fireEvent.click(screen.getByRole('button', { name: /任务 A/ }));
@@ -58,12 +62,6 @@ describe('语文 · 古诗词背诵镜场景', () => {
     expect(within(sceneSection()).getByText(/共 2 联/)).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: /任务 C/ }));
     expect((screen.getByRole('button', { name: /提交观察解释/ }) as HTMLButtonElement).disabled).toBe(true);
-    fireEvent.click(screen.getByRole('button', { name: '开始背诵' }));
-    fireEvent.click(screen.getByRole('button', { name: '结束背诵' }));
-    const save = screen.getByRole('button', { name: /保存本次结果/ }) as HTMLButtonElement;
-    expect(save.disabled).toBe(false);
-    fireEvent.click(save);
-    expect(screen.getByText(/已存 1\/2 次/)).toBeTruthy();
-    expect((screen.getByRole('button', { name: /提交观察解释/ }) as HTMLButtonElement).disabled).toBe(true);
+    expect(within(sceneSection()).getByText(/已存 0\/2 次/)).toBeTruthy();
   });
 });

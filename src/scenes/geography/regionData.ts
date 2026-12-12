@@ -40,8 +40,14 @@ export function cardFor(f: RegionFeature): RegionCard {
   return {
     区位: `位于${continent}${sub ? '的' + sub : ''}，可通过旋转地球观察它与海陆、邻国的相对位置。`,
     地形地貌: `${continent}区域，地形与气候的详细资料可通过"AI 讲解"获取（需联网配置 DeepSeek）。`,
-    人文特征: `人口约 ${f.properties.POP_EST ? Math.round(f.properties.POP_EST / 10000) / 100 + ' 千万' : '未知'}，更多信息可用"AI 讲解"获取。`,
+    人文特征: `人口约 ${formatPopulation(f.properties.POP_EST)}，更多信息可用"AI 讲解"获取。`,
   };
+}
+
+/** 人口数 → 中文习惯读法：1 亿以上用“亿”，否则用“万”（GeoJSON 的 POP_EST 单位是“人”）。 */
+export function formatPopulation(pop: unknown): string {
+  if (typeof pop !== 'number' || !isFinite(pop) || pop <= 0) return '未知';
+  return pop >= 1e8 ? `${(pop / 1e8).toFixed(2)} 亿` : `${Math.round(pop / 1e4)} 万`;
 }
 
 /** 任务 A 线索库：target 为 GeoJSON 的 NAME 字段。 */
@@ -66,10 +72,10 @@ export function lookupByLatLon(features: RegionFeature[], lat: number, lon: numb
 }
 
 
-/** 常用国家简称 → GeoJSON 正式中文名（NAME_ZH）。匹配时先用别名展开再查。 */
+/** 常用国家简称 → GeoJSON 正式中文名（NAME_ZH）。匹配时先用别名展开再查；正式名在数据里叫法不同时回退到简称本身。 */
 const ALIASES: Record<string, string> = {
   '中国': '中华人民共和国', '美国': '美国', '英国': '英国', '法国': '法国', '德国': '德国',
-  '韩国': '大韩民国', '朝鲜': '朝鲜', '南非': '南非', '新西兰': '新西兰', '澳洲': '澳大利亚',
+  '韩国': '大韩民国', '朝鲜': '朝鲜民主主义人民共和国', '南非': '南非', '新西兰': '新西兰', '澳洲': '澳大利亚',
   '俄罗斯': '俄罗斯', '印度': '印度', '埃及': '埃及', '巴西': '巴西', '阿根廷': '阿根廷',
   '加拿大': '加拿大', '墨西哥': '墨西哥', '日本': '日本', '意大利': '意大利', '西班牙': '西班牙',
   '荷兰': '荷兰', '瑞士': '瑞士', '瑞典': '瑞典', '挪威': '挪威', '芬兰': '芬兰',
@@ -80,25 +86,32 @@ const ALIASES: Record<string, string> = {
   '匈牙利': '匈牙利', '奥地利': '奥地利', '比利时': '比利时', '丹麦': '丹麦', '爱尔兰': '爱尔兰',
   '冰岛': '冰岛', '摩洛哥': '摩洛哥', '阿尔及利亚': '阿尔及利亚', '利比亚': '利比亚', '苏丹': '苏丹',
   '埃塞俄比亚': '埃塞俄比亚', '肯尼亚': '肯尼亚', '尼日利亚': '尼日利亚', '坦桑尼亚': '坦桑尼亚',
-  '蒙古': '蒙古', '巴基斯坦': '巴基斯坦', '孟加拉国': '孟加拉国', '斯里兰卡': '斯里兰卡', '尼泊尔': '尼泊尔',
+  '蒙古': '蒙古国', '巴基斯坦': '巴基斯坦', '孟加拉国': '孟加拉国', '斯里兰卡': '斯里兰卡', '尼泊尔': '尼泊尔',
   '哈萨克斯坦': '哈萨克斯坦', '阿富汗': '阿富汗', '新加坡': '新加坡', '柬埔寨': '柬埔寨', '老挝': '老挝',
 };
 
-/** 各国质心（多边形顶点平均，供语音定位 flyTo 使用）。 */
+/** 各国定位点（供语音定位 flyTo 使用）：优先用数据自带的标注点（LABEL_X / LABEL_Y）。
+ *  顶点平均对岛屿多、形状狭长或跨 180° 经线的国家会算偏——斐济被算进印度洋、法国被算到大西洋、美国被拉向西海岸。 */
 export function computeCentroids(features: RegionFeature[]): Map<string, { lat: number; lon: number; zh: string }> {
   const map = new Map<string, { lat: number; lon: number; zh: string }>();
   for (const f of features) {
+    const zh = regionName(f);
+    const { LABEL_X, LABEL_Y } = f.properties as Record<string, unknown>;
+    if (typeof LABEL_X === 'number' && typeof LABEL_Y === 'number') {
+      map.set(f.properties.NAME, { lat: LABEL_Y, lon: LABEL_X, zh });
+      continue;
+    }
     let latSum = 0, lonSum = 0, n = 0;
     for (const poly of (f.geometry.type === 'Polygon' ? [f.geometry.coordinates] : f.geometry.coordinates) as number[][][][])
       for (const ring of poly) for (let i = 0; i < ring.length; i += 4) { latSum += ring[i][1]; lonSum += ring[i][0]; n++; }
-    if (n) map.set(f.properties.NAME, { lat: latSum / n, lon: lonSum / n, zh: regionName(f) });
+    if (n) map.set(f.properties.NAME, { lat: latSum / n, lon: lonSum / n, zh });
   }
   return map;
 }
 
 /** 语音国名定位的纯规则匹配（可单测）：
  *  “定位日本 / 去埃及 / 找到巴西 / 看看澳大利亚”与裸国名（含常用简称，如“中国”）均可；
- *  最长正式名优先，避免“刚果民主共和国”被“刚果”截断；未命中返回 null。 */
+ *  最长名优先，避免“印度尼西亚”被“印度”、“刚果民主共和国”被“刚果”截断；未命中返回 null。 */
 export function matchCountry(text: string, countries: { zh: string; name: string }[]): { zh: string; name: string } | null {
   const t = text.replace(/\s/g, '');
   const candidates: { zh: string; name: string }[] = [];
@@ -107,19 +120,23 @@ export function matchCountry(text: string, countries: { zh: string; name: string
     for (const c of countries) if (s.includes(c.zh) && (!best || c.zh.length > best.zh.length)) best = c;
     if (best) candidates.push(best);
   };
+  let verbHit = false;
   for (const verb of ['定位', '找到', '去看看', '看看', '飞到', '去', '打开']) {
     const i = t.indexOf(verb);
-    if (i >= 0) push(t.slice(i + verb.length));
+    if (i >= 0) { verbHit = true; push(t.slice(i + verb.length)); }
   }
   push(t);
-  // 常用简称（“中国”→“中华人民共和国”等）映射到正式名。
+  // 常用简称（“中国”→“中华人民共和国”“蒙古”→“蒙古国”等）映射到数据里的正式名。
   for (const [alias, full] of Object.entries(ALIASES)) {
     if (t.includes(alias)) {
-      const c = countries.find(x => x.zh === full);
+      const c = countries.find(x => x.zh === full) ?? countries.find(x => x.zh === alias);
       if (c) candidates.push(c);
     }
   }
-  // 最长正式名优先：先正式名匹配，别名命中兜底。
-  const formal = candidates.slice(0, candidates.length);
-  return formal.find(c => !ALIASES[c.zh] === false) ?? formal[0] ?? null;
+  // 最长名优先：正式名与别名命中的候选放在一起比长度（旧实现的条件写反了，反而优先返回别名表里的短名）。
+  const best = candidates.slice().sort((a, b) => b.zh.length - a.zh.length)[0];
+  if (!best) return null;
+  // 没有定位动词时，整句必须基本就是国名——否则“沿海地区”这类普通句子里的“海地”也会被当成定位指令。
+  if (!verbHit && t.length - best.zh.length > 3) return null;
+  return best;
 }

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { bus } from '../../core/interaction';
+import { useWheel } from '../../core/useWheel';
 import type { SceneProps } from '../types';
 import { speak, useScenePolicy, useSceneSnapshot, useSceneVoicePolicy, useServices } from '../../core/services';
 import { SwipeDetector } from '../slides/pptGesture';
@@ -55,6 +56,9 @@ function MoonDisc({ elongDeg }: { elongDeg: number }) {
   return <canvas ref={ref} width={260} height={260} className="moon-disc" aria-label="地面视角月相" role="img" />;
 }
 
+/** 任务 C 的对比快照：月相名、照亮比例与夜间可见时长（任务要求对比的正是后两项）。 */
+type PhaseSnapshot = { name: MoonPhaseName; illumination: number; visibleHours: number };
+
 /** 地理实验四 · 月相仪：拖动月球公转，理解朔望圆缺的成因与周期。 */
 export function MoonPhaseScene({ active }: SceneProps) {
   const { notify, drag, pauseRecognition } = useServices();
@@ -65,7 +69,7 @@ export function MoonPhaseScene({ active }: SceneProps) {
   const [predName, setPredName] = useState<'' | MoonPhaseName>('');
   const [verdict, setVerdict] = useState<null | { ok: boolean; name: MoonPhaseName }>(null);
   const [bIndex, setBIndex] = useState(0);
-  const [savedC, setSavedC] = useState<{ name: MoonPhaseName; illumination: number }[]>([]);
+  const [savedC, setSavedC] = useState<PhaseSnapshot[]>([]);
   const [explanation, setExplanation] = useState('');
   const [completed, setCompleted] = useState(false);
   const [hint, setHint] = useState(0);
@@ -90,8 +94,10 @@ export function MoonPhaseScene({ active }: SceneProps) {
   const emit = (intent: Parameters<typeof bus.emit>[0]['intent'], value?: string, source: Parameters<typeof bus.emit>[0]['source'] = 'mouse') =>
     bus.emit({ scene: 'geo-moonphase', source, intent, phase: 'end', value });
 
-  // 播放一个月 + 挥手冲量的惯性推进（一个定时器统一驱动）。
+  // 播放一个月 + 挥手冲量的惯性推进（一个定时器统一驱动）。场景隐藏期间整个停掉——
+  // 否则它挂载后每 90ms 永远空转（月相仪常驻挂载），别的实验也在为它付代价。
   useEffect(() => {
+    if (!active) return;
     const timer = setInterval(() => {
       if (playing) setAge(a => (a + 0.12) % SYNODIC_MONTH);
       else if (Math.abs(vel.current) > 0.002) {
@@ -101,7 +107,7 @@ export function MoonPhaseScene({ active }: SceneProps) {
       }
     }, 90);
     return () => clearInterval(timer);
-  }, [playing]);
+  }, [playing, active]);
 
   // 场景级语音：四相跳转与"今天"查询；播报后暂停识别防回听。
   const lastVoice = useRef({ text: '', at: 0 });
@@ -118,10 +124,12 @@ export function MoonPhaseScene({ active }: SceneProps) {
       notify(`语音 · ${msg}`);
       return true;
     };
-    if (t.includes('新月') || t.includes('朔')) return hit('已调到新月', 0);
+    // 先认带限定词的弦月，再认满月；单字“望”只在整句以它结尾时才算（“调到望”），
+    // 否则“我希望看下弦月”里的“望”会抢先命中，把月亮跳成满月。
     if (t.includes('上弦')) return hit('已调到上弦月', SYNODIC_MONTH / 4);
-    if (t.includes('满月') || t.includes('望')) return hit('已调到满月', SYNODIC_MONTH / 2);
     if (t.includes('下弦')) return hit('已调到下弦月', (SYNODIC_MONTH * 3) / 4);
+    if (t.includes('满月') || t.includes('望月') || /望$/.test(t)) return hit('已调到满月', SYNODIC_MONTH / 2);
+    if (t.includes('新月') || t.includes('朔')) return hit('已调到新月', 0);
     if (t.includes('今天') || t.includes('今晚')) {
       const today = moonPhaseOnDate(new Date());
       return hit(`今天是${today.name}，照亮约 ${Math.round(today.illumination * 100)}%（教学近似）`, today.ageDays);
@@ -199,6 +207,9 @@ export function MoonPhaseScene({ active }: SceneProps) {
     compare: task === 'C' ? { saved: savedC } : null,
   }));
 
+  // 滚轮缩放：React 的 onWheel 是被动监听，preventDefault 不生效，改用非被动监听接管。
+  useWheel(host, deltaY => moon.current?.zoom(deltaY > 0 ? 0.2 : -0.2), active);
+
   const HINTS: Record<Task, string[]> = {
     free: ['拖动月球或月龄滑杆，看它绕地球公转一圈的变化。', '月球被照亮的一半永远朝太阳——变的是我们看到的角度。', '按“今天”查看真实日期对应的月相（教学近似）。'],
     A: ['先想日-地-月的相对位置：农历十五，地球在太阳和月亮中间。', '农历三十/初一，月亮在太阳和地球之间，亮面背对我们。', '对照②里的地面视角：你看到的是亮面的哪一部分？'],
@@ -231,9 +242,8 @@ export function MoonPhaseScene({ active }: SceneProps) {
       <button onClick={() => { const today = moonPhaseOnDate(new Date()); setPlaying(false); vel.current = 0; setAge(today.ageDays); notify(`今天（教学近似）：${today.name}，照亮约 ${Math.round(today.illumination * 100)}%。`); }}>今天</button>
       <span className="help">距角 {elong.toFixed(0)}° · 照亮 {(phase.illumination * 100).toFixed(0)}% · 确定性天文近似</span>
     </div>
-    <div className="geo-host" ref={host}
-      onWheel={e => { e.preventDefault(); moon.current?.zoom(e.deltaY > 0 ? 0.2 : -0.2); }}>
-      <MoonView hostRef={host} ref={moon} ageDays={age} />
+    <div className="geo-host" ref={host}>
+      <MoonView hostRef={host} ref={moon} ageDays={age} active={active} />
     </div>
     <aside className="side" style={{ marginTop: 16 }}>
       <div className="panel prediction">
@@ -243,14 +253,22 @@ export function MoonPhaseScene({ active }: SceneProps) {
           <div className="chips">{PHASES.map(p => <button key={p} disabled={!!verdict} className={predName === p ? 'selected' : ''} onClick={() => setPredName(p)}>{p}</button>)}</div>
           <button className="primary" disabled={!predName || !!verdict} onClick={() => emit('predict')}>提交预测</button>
           {verdict && <p className="notice">{verdict.ok ? `✓ 正确！农历${quiz.lunarDay}确实是${verdict.name}。` : `✗ 农历${quiz.lunarDay}实际是${verdict.name}——看②的地面视角。`}</p>}
-          <button onClick={() => { setQuizIndex((quizIndex + 1) % QUIZ.length); setPredName(''); setVerdict(null); setHint(0); notify('已切换到新题目。'); }}>换一题</button>
+          {/* 换题 = 新的一题：作答状态与上一题的解释一并清空，否则“已完成”会卡住后面每一题的提交。 */}
+          <button onClick={() => {
+            setQuizIndex((quizIndex + 1) % QUIZ.length); setPredName(''); setVerdict(null); setHint(0); setCompleted(false); setExplanation('');
+            notify('已切换到新题目。');
+          }}>换一题</button>
         </> : task === 'B' ? <>
           <p>目标相位：<b>{bTarget.name}</b>（距角 {bTarget.elong}°±5°）</p>
           <p className={bSatisfied ? 'notice' : 'help'}>{bSatisfied ? `✓ 达成！当前距角 ${elong.toFixed(1)}°，正是${bTarget.name}。补充解释后提交。` : `当前距角 ${elong.toFixed(1)}°——拖动月龄接近 ${bTarget.elong}°。`}</p>
         </> : task === 'C' ? <>
           {savedC.length === 0 && <p className="help">还没有快照。把月亮调到「新月」保存一次。</p>}
-          {savedC.map((s, i) => <p key={i} className="help">快照{i + 1}：{s.name} · 照亮 {Math.round(s.illumination * 100)}%</p>)}
-          <button disabled={savedC.length >= 2} onClick={() => { setSavedC(v => [...v.filter(s => s.name !== phase.name), { name: phase.name, illumination: phase.illumination }].slice(-2)); notify(`已保存${phase.name}快照。`); }}>保存当前月相</button>
+          {savedC.map((s, i) => <p key={i} className="help">快照{i + 1}：{s.name} · 照亮 {Math.round(s.illumination * 100)}% · 夜间可见约 {s.visibleHours} 小时</p>)}
+          <button disabled={savedC.length >= 2} onClick={() => {
+            // 快照连同可见时段一起记下：任务 C 要对比的就是“照亮比例 × 可见时段”。
+            setSavedC(v => [...v.filter(s => s.name !== phase.name), { name: phase.name, illumination: phase.illumination, visibleHours: Math.round(visibleHours(elong)) }].slice(-2));
+            notify(`已保存${phase.name}快照。`);
+          }}>保存当前月相</button>
           {cSatisfied && <p className="notice">✓ 朔望两帧已就绪！对比照亮比例与可见时段，解释后提交。</p>}
         </> : <p>{phase.name} · 照亮 {(phase.illumination * 100).toFixed(0)}% · {visibilityNote(phase.name)}</p>}
       </div>

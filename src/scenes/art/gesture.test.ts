@@ -90,6 +90,30 @@ describe('BloomVerse 手势引擎 · 挥手风暴', () => {
     for (let i = 1; i <= 20; i++) s = step(e, 100 + i * 33, [makeHand(0.8, 1.0, 0.5 + i * 0.004)]);
     expect(s.stormQueue.length).toBe(0);
   });
+  it('入场/丢失后重新入场：掌心直接对齐，不产生旋转冲量或误触风暴', () => {
+    const e = new GestureEngine();
+    const spins: number[] = [];
+    // 从画面边缘入场后站定：平滑值从画面中央“追赶”到 0.98 的位移不得算成横移。
+    let s = step(e, 0, [makeHand(0.8, 1.0, 0.98)]);
+    spins.push(s.spinTarget);
+    for (let i = 1; i <= 12; i++) { s = step(e, i * 40, [makeHand(0.8, 1.0, 0.98)]); spins.push(s.spinTarget); }
+    expect(s.handX).toBeCloseTo(0.98, 9);
+    expect(Math.max(...spins.map(Math.abs))).toBe(0);
+    expect(s.stormQueue.length).toBe(0);
+    // 丢失 → 空闲；从另一侧重新入场同样从零开始。
+    s = step(e, 2000, null);
+    expect(s.gesture).toBe('idle');
+    s = step(e, 2200, [makeHand(0.8, 1.0, 0.1)]);
+    expect(s.present).toBe(true);
+    expect(s.handX).toBeCloseTo(0.1, 9);
+    expect(s.spinTarget).toBe(0);
+    for (let i = 1; i <= 12; i++) s = step(e, 2200 + i * 40, [makeHand(0.8, 1.0, 0.1)]);
+    expect(s.stormQueue.length).toBe(0);
+    // 入场之后真实甩手仍然能触发风暴（基线重置没有把检测弄坏）。
+    for (let i = 1; i <= 14; i++) s = step(e, 2800 + i * 16, [makeHand(0.8, 1.0, 0.1 + i * 0.05)]);
+    expect(s.stormQueue.length).toBe(1);
+    expect(s.stormQueue[0].dirX).toBe(1);
+  });
   it('横移产生带惯性的旋转目标，停止后衰减', () => {
     const e = new GestureEngine();
     step(e, 0, [makeHand(0.8)]);
@@ -113,6 +137,19 @@ describe('BloomVerse 手势引擎 · 双手花海', () => {
     expect(s.seaRadius).toBeGreaterThan(near);
     expect(GESTURE_TUNING.seaRadiusFar).toBeGreaterThan(s.seaRadius - 0.5);
     s = step(e, 900, [makeHand(1)]);
+    expect(s.sea).toBe(false);
+  });
+  it('语音/面板锁定的花海（seaHold）：单手、丢手时都不收起，再次切换才解除', () => {
+    const e = new GestureEngine();
+    let s = step(e, 0, [makeHand(1)]);
+    s.seaHold = true; s.sea = true;
+    for (let i = 1; i <= 5; i++) s = step(e, i * 33, [makeHand(1)]);      // 单手在画面
+    expect(s.sea).toBe(true);
+    s = step(e, 1200, null);                                              // 手丢失 → 空闲呼吸
+    expect(s.gesture).toBe('idle');
+    expect(s.sea).toBe(true);
+    s.seaHold = false;                                                    // 再次说“花海”/点按钮：解除锁定
+    s = step(e, 1300, null);
     expect(s.sea).toBe(false);
   });
 });

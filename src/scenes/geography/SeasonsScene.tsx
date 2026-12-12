@@ -1,12 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { bus } from '../../core/interaction';
+import { useWheel } from '../../core/useWheel';
 import type { SceneProps } from '../types';
 import { speak, useScenePolicy, useSceneSnapshot, useSceneVoicePolicy, useServices } from '../../core/services';
 import { findRegion, type RegionFeature } from './geoMath';
 import { loadWorld, regionName } from './regionData';
 import { SwipeDetector } from '../slides/pptGesture';
+import { aimToCanvas } from './aim';
 import {
-  subsolarPoint, zoneOf, daylightHours, daylightState, altitudeAtSolarHour, shadowRatio, localTime,
+  subsolarPoint, zoneOf, daylightHours, daylightState, altitudeAtSolarHour, shadowRatio, localTime, fmtClock as fmt,
   ZONE_ORDER, type Zone, type DaylightState,
 } from './solarMath';
 import { GlobeView, type GlobeHandle } from './GlobeView';
@@ -42,8 +44,6 @@ const C_CITIES: Loc[] = [
   { zh: '悉尼', lat: -33.9, lon: 151.2 },
   { zh: '摩尔曼斯克', lat: 68.97, lon: 33.1 },
 ];
-
-const fmt = (h: number) => `${String(Math.floor(h)).padStart(2, '0')}:${String(Math.round((h % 1) * 60)).padStart(2, '0')}`;
 
 /** 剖面影子视图：地平线 + 当日太阳轨迹弧线 + 当前太阳位置 + 标杆与影长。
  *  面向赤道的剖面约定（北半球朝南/南半球朝北）：左东右西，正午太阳在中央。 */
@@ -124,6 +124,7 @@ export function SeasonsScene({ active }: SceneProps) {
   const host = useRef<HTMLDivElement>(null);
   const globe = useRef<GlobeHandle>(null);
   const swipe = useRef(new SwipeDetector());
+  const swipeGraceUntil = useRef(0);
   const twoHandsDist = useRef<number | null>(null);
   const pinchAnchor = useRef<{ x: number; y: number } | null>(null);
   const lastAim = useRef({ x: 0.5, y: 0.5 });
@@ -148,12 +149,12 @@ export function SeasonsScene({ active }: SceneProps) {
 
   useEffect(() => { loadWorld().then(setFeatures).catch(() => notify('边界数据加载失败。')); }, [notify]);
 
-  // 日期自动推进（演示“一年”）；setInterval 驱动，遮挡环境不冻结。
+  // 日期自动推进（演示“一年”）；setInterval 驱动。场景隐藏期间不推进（回来再接着走）。
   useEffect(() => {
-    if (!playing) return;
+    if (!playing || !active) return;
     const timer = setInterval(() => setDoy(v => (v % 365) + 1), 100);
     return () => clearInterval(timer);
-  }, [playing]);
+  }, [playing, active]);
 
   const selectAt = (nx: number, ny: number) => {
     const picked = globe.current?.pickAt(nx, ny);
@@ -161,7 +162,8 @@ export function SeasonsScene({ active }: SceneProps) {
     const f = findRegion(live.current.features ?? [], picked.lon, picked.lat);
     const zh = f ? regionName(f) : '海洋';
     setSelected({ name: f?.properties.NAME ?? 'ocean', zh, lat: picked.lat, lon: picked.lon });
-    if (live.current.task === 'C') setCLoc({ zh, lat: picked.lat, lon: picked.lon });
+    // 换了地点，“正午达成”要按新地点重新判定（与下拉框切换一致）。
+    if (live.current.task === 'C') { setCLoc({ zh, lat: picked.lat, lon: picked.lon }); setCDone(false); }
     notify(`已选中 ${zh}（${picked.lat.toFixed(1)}°, ${picked.lon.toFixed(1)}°）${live.current.task === 'C' ? '，影子实验室已切到该地' : ''}。`);
   };
 
@@ -203,7 +205,7 @@ export function SeasonsScene({ active }: SceneProps) {
 
   // 手势：与找国家/晨昏线同词汇——捏合点击选中、捏合拖动旋转、挥手惯性、双手张合缩放。
   useScenePolicy('geo-seasons', sample => {
-    if (sample.phase === 'cancel') { drag.current = null; pinchAnchor.current = null; swipe.current.reset(); twoHandsDist.current = null; globe.current?.freezeInertia(); return; }
+    if (sample.phase === 'cancel') { drag.current = null; pinchAnchor.current = null; swipe.current.reset(); twoHandsDist.current = null; swipeGraceUntil.current = 0; globe.current?.freezeInertia(); return; }
     if (sample.phase === 'start') {
       globe.current?.freezeInertia();
       pinchAnchor.current = { x: sample.x, y: sample.y };
@@ -211,8 +213,12 @@ export function SeasonsScene({ active }: SceneProps) {
       return;
     }
     if (sample.phase === 'end') {
+      swipeGraceUntil.current = performance.now() + 1200;   // 撤手静默期（与“找国家”一致）：松开捏合后的撤手动作不算挥手
       if (drag.current?.scene === 'geo-seasons' && pinchAnchor.current &&
-          Math.hypot(sample.x - pinchAnchor.current.x, sample.y - pinchAnchor.current.y) < 0.05) selectAt(lastAim.current.x, lastAim.current.y);
+          Math.hypot(sample.x - pinchAnchor.current.x, sample.y - pinchAnchor.current.y) < 0.05) {
+        const aim = aimToCanvas(host.current, lastAim.current.x, lastAim.current.y);   // 窗口坐标 → 画布坐标
+        selectAt(aim.x, aim.y);
+      }
       drag.current = null; pinchAnchor.current = null; swipe.current.reset();
       return;
     }
@@ -222,7 +228,7 @@ export function SeasonsScene({ active }: SceneProps) {
       if (twoHandsDist.current != null && Math.abs(d - twoHandsDist.current) > 0.008) globe.current?.zoom(-(d - twoHandsDist.current) * 2.4);
       twoHandsDist.current = d;
     } else twoHandsDist.current = null;
-    if (!sample.pinching) {
+    if (!sample.pinching && performance.now() >= swipeGraceUntil.current) {
       const dir = swipe.current.push(sample.x, sample.y, performance.now(), { pinching: false });
       if (dir) globe.current?.addSpin(dir === 'right' ? 1 : -1);
     } else swipe.current.reset();
@@ -286,6 +292,12 @@ export function SeasonsScene({ active }: SceneProps) {
     shadow: task === 'C' ? { city: cLoc.zh, latitude: Number(cLoc.lat.toFixed(2)), noonReached: cDone } : null,
   }));
 
+  // 滚轮缩放：React 的 onWheel 是被动监听，preventDefault 不生效，改用非被动监听接管。
+  useWheel(host, (deltaY, event) => {
+    if ((event.target as HTMLElement).closest('.globe-overlay')) return;
+    globe.current?.zoom(deltaY > 0 ? 0.2 : -0.2);
+  }, active);
+
   const zoneChips = ['热带', '北温带', '南温带', '北寒带', '南寒带'] as const;
   const stateChips = ['极昼', '昼长夜短', '昼夜平分', '昼短夜长', '极夜'] as const;
 
@@ -319,9 +331,8 @@ export function SeasonsScene({ active }: SceneProps) {
     <div className="geo-host" ref={host}
       onPointerDown={e => { if ((e.target as HTMLElement).closest('.globe-overlay')) return; try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* 忽略 */ } const p = canvasPos(e); pointerState.current = { down: true, moved: 0, x: p.x, y: p.y }; }}
       onPointerMove={e => { const s = pointerState.current; if (!s.down) return; const p = canvasPos(e); s.moved = Math.max(s.moved, Math.hypot(p.x - s.x, p.y - s.y)); globe.current?.applyRotate(p.x - s.x, p.y - s.y); s.x = p.x; s.y = p.y; }}
-      onPointerUp={e => { const s = pointerState.current; if (!s.down) return; s.down = false; if (s.moved < 0.02) { const p = canvasPos(e); selectAt(p.x, p.y); } }}
-      onWheel={e => { if ((e.target as HTMLElement).closest('.globe-overlay')) return; e.preventDefault(); globe.current?.zoom(e.deltaY > 0 ? 0.2 : -0.2); }}>
-      <GlobeView hostRef={host} ref={globe} features={features} selected={selected} graticule={graticule}
+      onPointerUp={e => { const s = pointerState.current; if (!s.down) return; s.down = false; if (s.moved < 0.02) { const p = canvasPos(e); selectAt(p.x, p.y); } }}>
+      <GlobeView hostRef={host} ref={globe} features={features} selected={selected} graticule={graticule} active={active}
         zones={zones} subsolarMarker={{ lat: subsolar.lat, lon: subsolar.lon }} highlightZone={highlightZone} />
     </div>
     <aside className="side" style={{ marginTop: 16 }}>
@@ -335,7 +346,11 @@ export function SeasonsScene({ active }: SceneProps) {
           <div className="chips">{stateChips.map(s => <button key={s} disabled={!!verdict} className={predState === s ? 'selected' : ''} onClick={() => setPredState(s)}>{s}</button>)}</div>
           <button className="primary" disabled={!predZone || !predState || !!verdict} onClick={() => emit('predict')}>提交预测</button>
           {verdict && <p className="notice">{verdict.ok ? `✓ 正确！${quiz.zh}确实属于${verdict.zone}、${verdict.state}。` : `✗ 实际是${verdict.zone} · ${verdict.state}——看看直射点在哪条纬线。`}</p>}
-          <button onClick={() => { setQuizIndex((quizIndex + 1) % QUIZ.length); setPredZone(''); setPredState(''); setVerdict(null); setHint(0); notify('已切换到新题目。'); }}>换一题</button>
+          {/* 换题 = 新的一题：作答状态与上一题的解释一并清空，否则“已完成”会卡住后面每一题的提交。 */}
+          <button onClick={() => {
+            setQuizIndex((quizIndex + 1) % QUIZ.length); setPredZone(''); setPredState(''); setVerdict(null); setHint(0); setCompleted(false); setExplanation('');
+            notify('已切换到新题目。');
+          }}>换一题</button>
         </> : task === 'B' ? <>
           <p>{bTarget.mode === '极昼' ? '☀' : '☾'} 目标地点：
             <select value={bIndex} onChange={e => { setBIndex(Number(e.target.value)); setCompleted(false); }}>{B_TARGETS.map((t, i) => <option key={t.zh} value={i}>{t.zh} · 出现{t.mode}</option>)}</select>

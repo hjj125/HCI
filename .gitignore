@@ -2,3 +2,12 @@ node_modules/
 dist/
 *.tsbuildinfo
 .env
+public/mediapipe/*.part
+
+# 课程提交用的视频、答辩材料与工作目录：体积大且不属于源码，不进版本库
+视频.zip
+提交汇总/
+*.docx
+*.mp4
+.workbuddy/
+*.pptx

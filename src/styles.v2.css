@@ -146,6 +146,8 @@ footer{color:#93a0b4;border-top:1px solid var(--line)}
 .stat-num{font-size:21px;color:#26324e;font-weight:850;line-height:1.2;font-variant-numeric:tabular-nums}
 .stat-cap{color:#8d9cb2;font-size:10.5px;margin-top:2px}
 .section{margin-top:34px}
+/* 定位到实验区时给吸顶栏留位：否则标题与搜索框会被 64px 的顶栏盖住。 */
+#home-experiments{scroll-margin-top:76px}
 .section-head{display:flex;align-items:flex-end;justify-content:space-between;margin-bottom:16px;gap:14px;flex-wrap:wrap}
 .section-head h2{font-size:20px;margin:0}
 .section-sub{font-size:11.5px;color:#93a0b4;margin-top:5px}
@@ -303,6 +305,8 @@ footer{color:#93a0b4;border-top:1px solid var(--line)}
 .status.slim{color:#7e94b4;font-size:10.5px;line-height:1.6;padding:2px 4px;display:flex;flex-direction:column;gap:3px}
 .status.slim b{font-weight:600}
 .status.slim b.ok{color:#7bf0cf}
+/* 语音识别失败（麦克风被拒等）：enabled 已是 false，状态行仍要留一条可见的告警。 */
+.status.slim .warn{color:#f4c784}
 
 /* ---- 顶栏精修 ---- */
 .search-box .s-ico{color:#a3acc0;flex-shrink:0;display:grid}

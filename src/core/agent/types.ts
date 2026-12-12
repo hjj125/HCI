@@ -8,6 +8,9 @@ import type { SceneId } from '../interaction';
 /** 智能体运行阶段（驱动面板状态胶囊与化身动画）。 */
 export type AgentPhase = 'off' | 'idle' | 'perceiving' | 'thinking' | 'acting' | 'speaking';
 
+/** 一次 LLM 请求的结果：ok=拿到文本；unconfigured=服务端未配置 key；busy=限流或当日额度用尽；error=其他失败/被中止。 */
+export type AgentLlmStatus = 'ok' | 'unconfigured' | 'busy' | 'error';
+
 /** 行动算子：say=气泡+TTS；demo=派发场景适配器的演示脚本；hint=复用总线既有提示通道。 */
 export type AgentOp =
   | { op: 'say'; text: string }
@@ -42,6 +45,9 @@ export type SceneAgentAdapter = {
    * （预测、应验、扰动重看、完成总结）应走 say 让用户"听见"，过程性提示仍走 notify。
    */
   run: (script: string, param?: string, say?: (text: string) => void) => void | Promise<void>;
+  /** 把一句自然语言解析为演示脚本（可选）：语音直通（"搭一个水分子"）与未配置大模型时的打字请求共用同一张词表。
+   *  announce 是开口前的一句招呼（经灵犀的声音说出）；解析不了返回 null。 */
+  matchDemo?: (text: string) => { script: string; announce?: string } | null;
   /** 学生操作打断演示时的"软打断"钩子（可选）：实现者自行暂停-重感知-自适应继续；
    *  未实现则运行时回退为硬取消（学生操作即打断）。 */
   disturb?: () => void;

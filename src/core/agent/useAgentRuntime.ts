@@ -14,6 +14,8 @@ export function useAgentRuntime(opts: {
   enabled: boolean;
   policies: MutableRefObject<Map<SceneId, SceneAgentAdapter>>;
   snapshots: MutableRefObject<Map<SceneId, () => Record<string, unknown>>>;
+  /** 把控制器交回平台壳：场景经 services.requestAgentDemo 发起的语音直通演示要走到同一个控制器。 */
+  ctlRef?: MutableRefObject<AgentController | null>;
 }) {
   const { pauseRecognition } = useServices();
   const [phase, setPhase] = useState<AgentPhase>('idle');
@@ -25,23 +27,28 @@ export function useAgentRuntime(opts: {
   const ctlRef = useRef<AgentController | null>(null);
   if (!ctlRef.current) {
     const sceneTitle = () => AGENT_SCENE_TITLES[latest.current.scene] ?? latest.current.scene;
+    // 灵犀出声：受面板“语音播报”开关控制；播报期间暂停语音识别，防喇叭回听造成自激。
+    const voiceOut = (text: string) => {
+      if (!text || !latest.current.ttsOn) return;
+      const ms = speak(text);
+      if (ms) pauseRecognition(ms + 800);
+    };
     ctlRef.current = createAgentController({
       scene: () => latest.current.scene,
       getSnapshot: s => opts.snapshots.current.get(s)?.(),
       getAdapter: s => opts.policies.current.get(s),
-      say: text => {
-        setBubble(text);
-        if (text && latest.current.ttsOn) { const ms = speak(text); if (ms) pauseRecognition(ms + 800); }
-      },
+      say: (text, o) => { setBubble(text); if (!o?.silent) voiceOut(text); },
+      speak: voiceOut,
       appendDelta: d => setBubble(b => b + d),
       emit: e => bus.emit(e),
-      narratePlan: (p, plan, onDelta) =>
-        streamAgentChat({ scene: p.scene, sceneTitle: sceneTitle(), mode: 'narrate', snapshot: p.snapshot, events: p.events }, onDelta),
-      askStream: (question, history, perception, onDelta) =>
-        streamAgentChat({ scene: perception.scene, sceneTitle: sceneTitle(), mode: 'ask', snapshot: perception.snapshot, events: perception.events, question, history }, onDelta),
+      narratePlan: (p, plan, onDelta, signal) =>
+        streamAgentChat({ scene: p.scene, sceneTitle: sceneTitle(), mode: 'narrate', snapshot: p.snapshot, events: p.events }, onDelta, signal),
+      askStream: (question, history, perception, onDelta, signal) =>
+        streamAgentChat({ scene: perception.scene, sceneTitle: sceneTitle(), mode: 'ask', snapshot: perception.snapshot, events: perception.events, question, history }, onDelta, signal),
       onStateChange: s => { setPhase(s.phase); setOffer(s.offer); },
     });
   }
+  if (opts.ctlRef) opts.ctlRef.current = ctlRef.current;
   useEffect(() => bus.subscribe(e => ctlRef.current?.onBusEvent({ scene: e.scene, source: e.source, intent: e.intent, phase: e.phase, value: e.value })), []);
   useEffect(() => {
     // 2 秒轮询：poll 只是读快照 + 规则匹配，开销可忽略；间隔越短，"搭错 → 指向"越跟手。

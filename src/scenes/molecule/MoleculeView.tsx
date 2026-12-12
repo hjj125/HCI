@@ -1,5 +1,6 @@
 import { forwardRef, useEffect, useImperativeHandle, useRef } from 'react';
 import * as THREE from 'three';
+import { showGlFallback } from '../glFallback';
 import { ELEMENT_ZH, VALENCE, type Atom, type Bond, type Element } from './molecule';
 
 export type MoleculeHandle = {
@@ -20,6 +21,10 @@ type Props = {
   atoms: Atom[];
   bonds: Bond[];
   selectedId: number | null;
+  /** 灵犀“指向”的原子：与选中同样的高亮与键数徽标，但不占用学生的选中状态（不会误成键）。 */
+  focusId?: number | null;
+  /** 场景是否激活：隐藏时停掉渲染循环（所有场景常驻挂载，不门控就是 60fps 空转）。 */
+  active: boolean;
   onAtomClick: (id: number) => void;
   /** VSEPR 理想坐标（null = 自由摆放模式，走弹簧物理）。 */
   targets: Map<number, { x: number; y: number; z: number }> | null;
@@ -33,7 +38,7 @@ const bondKeyOf = (a: number, b: number) => (a < b ? `${a}-${b}` : `${b}-${a}`);
 
 /** 球棍模型视图：拓扑（原子/键）由场景给入；位置默认缓动到 VSEPR 理想坐标（可拖动，松手回到理想位），
  *  切到自由摆放时退回弹簧物理。交互为点选式：点击原子 → 场景解释成键/升级双键/断键。 */
-export const MoleculeView = forwardRef<MoleculeHandle, Props>(function MoleculeView({ hostRef, atoms, bonds, selectedId, onAtomClick, targets, fullIds }, ref) {
+export const MoleculeView = forwardRef<MoleculeHandle, Props>(function MoleculeView({ hostRef, atoms, bonds, selectedId, focusId = null, active, onAtomClick, targets, fullIds }, ref) {
   const world = useRef<any>(null);
   const pos = useRef(new Map<number, { x: number; y: number; z: number }>());
   const usedRef = useRef(new Map<number, number>());
@@ -45,10 +50,14 @@ export const MoleculeView = forwardRef<MoleculeHandle, Props>(function MoleculeV
     nudge: null as null | { id: number; offset: { x: number; y: number; z: number }; until: number },
   });
   const ui = useRef({
-    atoms, bonds, selectedId, onAtomClick, targets, fullIds,
-    dragging: null as null | { id: number; planeZ: number }, down: null as null | { x: number; y: number }, moved: 0,
+    atoms, bonds, selectedId, focusId, active, onAtomClick, targets, fullIds,
+    dragging: null as null | { id: number; planeZ: number },
+    // 按下点（固定）与累计路程分开记：判定“点选”看按下点到抬起点的净位移，
+    // 手势捏合期间指尖抖动会让累计路程轻松超过阈值，按路程判会把每次捏合点选都当成拖动。
+    down: null as null | { x: number; y: number }, moved: 0, pressId: null as number | null,
   });
-  ui.current.atoms = atoms; ui.current.bonds = bonds; ui.current.selectedId = selectedId; ui.current.onAtomClick = onAtomClick;
+  ui.current.atoms = atoms; ui.current.bonds = bonds; ui.current.selectedId = selectedId; ui.current.focusId = focusId;
+  ui.current.active = active; ui.current.onAtomClick = onAtomClick;
   ui.current.targets = targets; ui.current.fullIds = fullIds;
 
   const pick = (nx: number, ny: number): number | null => {
@@ -74,22 +83,25 @@ export const MoleculeView = forwardRef<MoleculeHandle, Props>(function MoleculeV
       const st = ui.current;
       if (phase === 'start') {
         const id = pick(nx, ny);
-        st.moved = 0; st.down = { x: nx, y: ny };
+        st.moved = 0; st.down = { x: nx, y: ny }; st.pressId = id;
         const p = id != null ? pos.current.get(id) : null;
         st.dragging = id != null && p ? { id, planeZ: p.z } : null;
         return;
       }
       if (phase === 'update') {
         if (st.down) st.moved += Math.hypot(nx - st.down.x, ny - st.down.y);
-        st.down = { x: nx, y: ny };
         if (st.dragging) dragTo(nx, ny, st.dragging.id, st.dragging.planeZ);
         return;
       }
-      if (phase === 'end' && st.moved < 0.03) {
-        const id = pick(nx, ny);
-        if (id != null) st.onAtomClick(id);
+      if (phase === 'end') {
+        // 点选 = 抬起点离按下点很近，且中途没有拖出去又拖回来；认的是按下时压住的那个原子。
+        const tap = st.down && Math.hypot(nx - st.down.x, ny - st.down.y) < 0.04 && st.moved < 0.2;
+        if (tap) {
+          const id = st.pressId ?? pick(nx, ny);
+          if (id != null) st.onAtomClick(id);
+        }
       }
-      st.dragging = null; st.down = null;
+      st.dragging = null; st.down = null; st.pressId = null;
     },
     zoom(delta) {
       const w = world.current; if (!w) return;
@@ -113,7 +125,7 @@ export const MoleculeView = forwardRef<MoleculeHandle, Props>(function MoleculeV
     const el = hostRef.current; if (!el) return;
     let renderer: THREE.WebGLRenderer;
     try { renderer = new THREE.WebGLRenderer({ antialias: true }); }
-    catch { el.textContent = 'WebGL 不可用，请启用硬件加速。任务面板仍可使用。'; return; }
+    catch { showGlFallback(el, 'WebGL 不可用，请启用硬件加速。任务面板仍可使用。'); return; }
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     el.appendChild(renderer.domElement);
     if (getComputedStyle(el).position === 'static') el.style.position = 'relative';
@@ -140,7 +152,9 @@ export const MoleculeView = forwardRef<MoleculeHandle, Props>(function MoleculeV
     const resize = () => { const w = el.clientWidth, h = el.clientHeight; renderer.setSize(w, h); camera.aspect = h ? w / h : 1; camera.updateProjectionMatrix(); };
     const observer = new ResizeObserver(resize); observer.observe(el); resize();
     let frame = 0;
+    let running = false;
     const tick = () => {
+      if (!running) return;
       frame = requestAnimationFrame(tick);
       const st = ui.current;
       const list = st.atoms;
@@ -201,9 +215,10 @@ export const MoleculeView = forwardRef<MoleculeHandle, Props>(function MoleculeV
         m.scale.set(1, len, 1);
         m.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir.normalize());
       }
-      // 选中原子的键数徽标（投影到屏幕坐标；转到背面时隐藏）。
-      const sel = st.selectedId != null ? st.atoms.find(a => a.id === st.selectedId) : null;
-      const sp = st.selectedId != null ? pos.current.get(st.selectedId) : null;
+      // 高亮原子（学生选中，或灵犀指向）的键数徽标（投影到屏幕坐标；转到背面时隐藏）。
+      const focus = st.focusId ?? st.selectedId;
+      const sel = focus != null ? st.atoms.find(a => a.id === focus) : null;
+      const sp = focus != null ? pos.current.get(focus) : null;
       if (sel && sp) {
         const v = new THREE.Vector3(sp.x, sp.y, sp.z).project(camera);
         if (v.z < 1) {
@@ -234,11 +249,31 @@ export const MoleculeView = forwardRef<MoleculeHandle, Props>(function MoleculeV
       } else handEl.style.display = 'none';
       renderer.render(scene, camera);
     };
-    world.current = { camera, atomGroup, bondGroup, renderer, observer };
-    tick();
-    return () => { cancelAnimationFrame(frame); observer.disconnect(); renderer.dispose(); renderer.domElement.remove(); badge.remove(); handEl.remove(); world.current = null; };
+    // 渲染循环随场景激活启停：隐藏时一帧都不画，重新可见时先量尺寸（隐藏期间画布宽高可能变化）。
+    const start = () => { if (running) return; running = true; resize(); frame = requestAnimationFrame(tick); };
+    const stop = () => { running = false; cancelAnimationFrame(frame); };
+    world.current = { camera, atomGroup, bondGroup, renderer, observer, start, stop };
+    if (ui.current.active) start();
+    return () => { stop(); observer.disconnect(); renderer.dispose(); renderer.domElement.remove(); badge.remove(); handEl.remove(); world.current = null; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  useEffect(() => {
+    if (!active) return;
+    world.current?.start();
+    return () => world.current?.stop();
+  }, [active]);
+
+  // 理想几何变化后按需拉远镜头：原子若会落到视野外（如长链分子的上下端），退到刚好装下为止。
+  // 只拉远不拉近，学生手动缩放的距离尽量保留；范围与滚轮缩放一致（上限 6）。
+  useEffect(() => {
+    const w = world.current; if (!w || !targets) return;
+    let maxX = 0, maxY = 0;
+    for (const p of targets.values()) { maxX = Math.max(maxX, Math.abs(p.x) + 0.3); maxY = Math.max(maxY, Math.abs(p.y) + 0.3); }
+    const tan = Math.tan((w.camera.fov * Math.PI) / 360);
+    const need = Math.max(maxY / tan, maxX / (tan * (w.camera.aspect || 1))) * 1.08;
+    w.camera.position.z = Math.max(2.2, Math.min(6, Math.max(w.camera.position.z, need)));
+  }, [targets]);
 
   // 新原子落位：理想几何模式下直接出生在 VSEPR 目标位附近；自由模式放在最后一个原子附近。
   useEffect(() => {
@@ -257,7 +292,7 @@ export const MoleculeView = forwardRef<MoleculeHandle, Props>(function MoleculeV
     for (const id of [...pos.current.keys()]) if (!atoms.some(a => a.id === id)) pos.current.delete(id);
   }, [atoms]);
 
-  // 拓扑/选中变化 → 重建网格（选中原子自发光高亮；满价原子灰调——不能再连新键）。
+  // 拓扑/选中变化 → 重建网格（选中或被指向的原子自发光高亮；满价原子灰调——不能再连新键）。
   useEffect(() => {
     const w = world.current; if (!w) return;
     const used = new Map<number, number>();
@@ -266,13 +301,15 @@ export const MoleculeView = forwardRef<MoleculeHandle, Props>(function MoleculeV
       used.set(b.b, (used.get(b.b) ?? 0) + b.order);
     }
     usedRef.current = used;
+    // 旧网格显式释放 GPU 资源（每次选中都会重建，不能只等 GC）。
+    for (const m of [...w.atomGroup.children, ...w.bondGroup.children] as THREE.Mesh[]) { m.geometry.dispose(); (m.material as THREE.Material).dispose(); }
     w.atomGroup.clear(); w.bondGroup.clear();
     for (const a of atoms) {
       const base = new THREE.Color(COLORS[a.el]);
       const color = ui.current.fullIds.has(a.id) ? base.lerp(new THREE.Color(0x97a1ac), 0.5) : base;
       const mesh = new THREE.Mesh(
         new THREE.SphereGeometry(RADII[a.el], 24, 24),
-        new THREE.MeshPhongMaterial({ color, shininess: 30, emissive: selectedId === a.id ? 0x1a8f80 : 0x000000 }),
+        new THREE.MeshPhongMaterial({ color, shininess: 30, emissive: selectedId === a.id || focusId === a.id ? 0x1a8f80 : 0x000000 }),
       );
       mesh.userData.id = a.id;
       w.atomGroup.add(mesh);
@@ -284,7 +321,7 @@ export const MoleculeView = forwardRef<MoleculeHandle, Props>(function MoleculeV
         w.bondGroup.add(cyl);
       }
     }
-  }, [atoms, bonds, selectedId]);
+  }, [atoms, bonds, selectedId, focusId]);
 
   return null;
 });

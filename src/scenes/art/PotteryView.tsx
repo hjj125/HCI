@@ -1,6 +1,7 @@
 import { forwardRef, useEffect, useImperativeHandle, useRef } from 'react';
 import * as THREE from 'three';
 import { GLTFExporter } from 'three/addons/exporters/GLTFExporter.js';
+import { showGlFallback } from '../glFallback';
 import { lathePoints, type Profile } from './pottery';
 
 export type PotteryHandle = {
@@ -14,6 +15,8 @@ export type PotteryHandle = {
 };
 type Props = {
   hostRef: React.RefObject<HTMLDivElement | null>;
+  /** 场景是否激活：隐藏期间停掉渲染循环（场景常驻挂载，靠它省掉后台每帧渲染）。 */
+  active: boolean;
   profile: Profile;
   /** 彩绘纹理画布（场景创建并持有，本视图仅作 CanvasTexture 消费）。 */
   textureCanvas: HTMLCanvasElement | null;
@@ -27,7 +30,7 @@ const R_SCALE = 0.52, Y_SCALE = 0.8;   // 纵向比例拉高：默认圆柱高�
 
 /** 陶艺轮盘视图：转盘持续旋转，陶坯为 LatheGeometry 旋转体，表面贴彩绘 CanvasTexture。
  *  生命周期遵循 CubeView 模式：场景一次创建、profile 变化节流重建几何、tick 不引用 world.current。 */
-export const PotteryView = forwardRef<PotteryHandle, Props>(function PotteryView({ hostRef, profile, textureCanvas, paintVersion, speed }, ref) {
+export const PotteryView = forwardRef<PotteryHandle, Props>(function PotteryView({ hostRef, active, profile, textureCanvas, paintVersion, speed }, ref) {
   const world = useRef<any>(null);
   const ui = useRef({ profile, textureCanvas, paintVersion, speed });
   ui.current = { profile, textureCanvas, paintVersion, speed };
@@ -73,7 +76,7 @@ export const PotteryView = forwardRef<PotteryHandle, Props>(function PotteryView
     const el = hostRef.current; if (!el) return;
     let renderer: THREE.WebGLRenderer;
     try { renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true }); }
-    catch { el.textContent = 'WebGL 不可用，请启用硬件加速。任务面板仍可使用。'; return; }
+    catch { showGlFallback(el, 'WebGL 不可用，请启用硬件加速。任务面板仍可使用。'); return; }
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     renderer.shadowMap.enabled = true;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
@@ -124,14 +127,14 @@ export const PotteryView = forwardRef<PotteryHandle, Props>(function PotteryView
       clearcoat: 0.18, clearcoatRoughness: 0.35, sheen: 0.45, side: THREE.DoubleSide,
     }));
     clay.castShadow = true;
-    scene.add(clay);
+    wheelGroup.add(clay);   // 陶坯坐在转盘上随轮同转（彩绘贴图贴在坯上，一起转）
     // 捏合代理柱：手指在坯附近但未碰到泥时仍可取高度与内外侧（渲染不可见）。
     const pinchProxy = new THREE.Mesh(new THREE.CylinderGeometry(0.62, 0.62, 0.72, 16), new THREE.MeshBasicMaterial({ transparent: true, opacity: 0, depthWrite: false }));
     pinchProxy.position.y = 0.32;
     scene.add(pinchProxy);
     const resize = () => { const w = el.clientWidth, h = el.clientHeight; renderer.setSize(w, h); camera.aspect = h ? w / h : 1; camera.updateProjectionMatrix(); };
     const observer = new ResizeObserver(resize); observer.observe(el); resize();
-    let frame = 0, prev = performance.now();
+    let frame = 0, prev = performance.now(), running = false;
     const tick = () => {
       frame = requestAnimationFrame(tick);
       const now = performance.now();
@@ -139,10 +142,13 @@ export const PotteryView = forwardRef<PotteryHandle, Props>(function PotteryView
       wheelGroup.rotation.y += ui.current.speed * dt;   // 陶轮与陶坯同转
       renderer.render(scene, camera);
     };
-    tick();
-    world.current = { camera, scene, clay, pinchProxy, observer, renderer };
+    world.current = {
+      camera, scene, clay, pinchProxy, observer, renderer,
+      start() { if (running) return; running = true; resize(); prev = performance.now(); frame = requestAnimationFrame(tick); },
+      stop() { if (!running) return; running = false; cancelAnimationFrame(frame); },
+    };
     return () => {
-      cancelAnimationFrame(frame); observer.disconnect();
+      world.current?.stop(); observer.disconnect();
       scene.traverse(obj => {
         const m = obj as THREE.Mesh;
         if (m.geometry) m.geometry.dispose();
@@ -178,12 +184,20 @@ export const PotteryView = forwardRef<PotteryHandle, Props>(function PotteryView
     if (textureCanvas && !w.texture) {
       w.texture = new THREE.CanvasTexture(textureCanvas);
       w.texture.wrapS = THREE.RepeatWrapping;
+      w.texture.colorSpace = THREE.SRGBColorSpace;   // 画布存的是 sRGB 釉色：不声明会按线性色采样，烧出来发白
       w.clay.material.map = w.texture;
       w.clay.material.color.set(0xffffff);
       w.clay.material.needsUpdate = true;
     }
     if (w.texture) w.texture.needsUpdate = true;
   }, [textureCanvas, paintVersion]);
+
+  // 场景隐藏期间停掉渲染循环；重新激活时按当前尺寸续上（隐藏时容器是 0×0，不能沿用旧尺寸）。
+  useEffect(() => {
+    if (!active) return;
+    world.current?.start();
+    return () => world.current?.stop();
+  }, [active]);
 
   return null;
 });

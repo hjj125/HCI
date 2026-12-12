@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import {
-  subsolarPoint, sunVector, isDaylight, localTime,
+  subsolarPoint, sunVector, isDaylight, localTime, fmtClock,
   zoneOf, daylightHours, daylightState, altitudeAtSolarHour, solarAltitude, shadowRatio, sunriseSunset,
 } from './solarMath';
 import { latLonToVector3 } from './geoMath';
@@ -106,5 +106,31 @@ describe('五带与四季内核', () => {
     expect(up).toBeLessThan(5.5);
     expect(down).toBeGreaterThan(18.5);
     expect(down).toBeLessThan(20);
+  });
+});
+
+describe('时刻格式与晨昏线题库', () => {
+  it('按总分钟四舍五入再拆分，不会出现 "05:60"', () => {
+    expect(fmtClock(5.999)).toBe('06:00');
+    expect(fmtClock(7.07)).toBe('07:04');
+    expect(fmtClock(23.999)).toBe('00:00');
+    expect(fmtClock(-0.5)).toBe('23:30');
+    expect(fmtClock(12)).toBe('12:00');
+  });
+  it('晨昏线任务 A 题库：题面只给 UTC，按春分日判题；每题答案都远离日出日落 1 小时以上', () => {
+    // 与 DayNightScene.QUIZ 保持一致
+    const quiz = [
+      { utc: 2, lat: 40.7, lon: -74.0 }, { utc: 0, lat: 35.7, lon: 139.7 }, { utc: 10, lat: -33.9, lon: 151.2 },
+      { utc: 23, lat: 48.9, lon: 2.35 }, { utc: 3, lat: 34.1, lon: -118.2 },
+    ];
+    expect(quiz.map(q => isDaylight(q.lat, q.lon, q.utc, 80))).toEqual([false, true, false, false, false]);
+    for (const q of quiz) {
+      const solar = localTime(q.lon, q.utc);
+      // 当地太阳时到日出（6:00）/日落（18:00）的最小距离，含跨午夜的回绕
+      expect(Math.min(...[6, 18, 30, -6].map(h => Math.abs(solar - h)))).toBeGreaterThan(1);
+    }
+    // 反例说明为什么必须固定日期：纽约 UTC 12 在夏至是白昼、在冬至是黑夜（同一道题两个答案）
+    expect(isDaylight(40.7, -74, 12, 172)).toBe(true);
+    expect(isDaylight(40.7, -74, 12, 355)).toBe(false);
   });
 });

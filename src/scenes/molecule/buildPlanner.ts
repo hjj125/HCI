@@ -15,6 +15,7 @@ export const goalFromSpec = (spec: MoleculeDemo): BuildGoal => ({ atoms: spec.at
 export type BuildAction =
   | { kind: 'remove'; id: number }
   | { kind: 'add'; el: Element }
+  | { kind: 'unbond'; a: number; b: number }                              // a/b 为画布原子 id
   | { kind: 'bond'; a: number; b: number; order: 1 | 2 }; // a/b 为画布原子 id
 
 export type PredictedState = {
@@ -39,6 +40,9 @@ export function predictState(atoms: Atom[], bonds: Bond[], action: BuildAction):
     nextAtoms = nextAtoms.filter(a => a.id !== action.id);
     nextBonds = nextBonds.filter(b => b.a !== action.id && b.b !== action.id);
     touched = action.id;
+  } else if (action.kind === 'unbond') {
+    nextBonds = nextBonds.filter(b => bondKey(b.a, b.b) !== bondKey(action.a, action.b));
+    touched = action.a;
   } else {
     const key = bondKey(action.a, action.b);
     const existing = nextBonds.find(b => bondKey(b.a, b.b) === key);
@@ -89,15 +93,31 @@ export function planBuild(goal: BuildGoal, atoms: Atom[], bonds: Bond[]): BuildA
     taken[el] = k + 1;
   }
   for (let i = 0; i < goal.atoms.length; i++) if (!specToCanvas.has(i)) actions.push({ kind: 'add', el: goal.atoms[i] });
-  // 2) 键：直接按目标结构映射到画布原子对；已有键级不足则升级，超出（不该发生）跳过。
+  // 2) 键：直接按目标结构映射到画布原子对。先拆“目标里没有的键”（学生插手连错的键、键级过高的键）——
+  //    不拆的话它们既占着价数让目标键连不上，最后也一定判不合法，演示只能停在“接近了”。
+  //    再补齐缺失/键级不足的目标键（容量不足的跳过）。拆与补都只执行第一步，下一轮重新感知。
   if (!actions.some(a => a.kind === 'add' || a.kind === 'remove')) {
+    const goalOrder = new Map<string, 1 | 2>();
+    for (const gb of goal.bonds) {
+      const a = specToCanvas.get(gb.a), b = specToCanvas.get(gb.b);
+      if (a != null && b != null) goalOrder.set(bondKey(a, b), gb.order);
+    }
     const used = new Map<number, number>();
-    const currentOrder = new Map<string, 1 | 2>();
     for (const b of bonds) {
       used.set(b.a, (used.get(b.a) ?? 0) + b.order);
       used.set(b.b, (used.get(b.b) ?? 0) + b.order);
-      currentOrder.set(bondKey(b.a, b.b), b.order);
     }
+    for (const b of bonds) {
+      const key = bondKey(b.a, b.b);
+      const want = goalOrder.get(key);
+      if (want !== undefined && want >= b.order) continue;
+      actions.push({ kind: 'unbond', a: b.a, b: b.b });
+      used.set(b.a, (used.get(b.a) ?? 0) - b.order);
+      used.set(b.b, (used.get(b.b) ?? 0) - b.order);
+    }
+    const currentOrder = new Map<string, 1 | 2>();
+    for (const b of bonds) currentOrder.set(bondKey(b.a, b.b), b.order);
+    for (const act of actions) if (act.kind === 'unbond') currentOrder.delete(bondKey(act.a, act.b));
     for (const gb of goal.bonds) {
       const a = specToCanvas.get(gb.a), b = specToCanvas.get(gb.b);
       if (a == null || b == null) continue;

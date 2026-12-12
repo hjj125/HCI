@@ -1,20 +1,26 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { bus } from '../../core/interaction';
+import { useWheel } from '../../core/useWheel';
 import type { SceneProps } from '../types';
 import { useScenePolicy, useSceneSnapshot, useServices } from '../../core/services';
 import { findRegion, type RegionFeature } from './geoMath';
 import { loadWorld, regionName } from './regionData';
 import { SwipeDetector } from '../slides/pptGesture';
-import { isDaylight, localTime, subsolarPoint, sunVector } from './solarMath';
+import { aimToCanvas } from './aim';
+import { fmtClock as fmt, isDaylight, localTime, subsolarPoint, sunVector } from './solarMath';
 import { GlobeView, type GlobeHandle } from './GlobeView';
 
 type Selection = { name: string; zh: string; lat: number; lon: number };
 
+/** 任务 A 只给 UTC 时刻、不给日期：判题固定在春分日（全球昼夜各约 12 小时，答案不随节气变化）。
+ *  题目时刻都避开日出日落前后 1 小时，答案有充分余量；也都不是重置后的默认时刻 UTC 12:00——
+ *  出题时把城市转到眼前并打标记，不会顺带把“该时刻的昼夜”直接演示给学生。 */
+const QUIZ_DOY = 80;
 /** 任务 A 题库：给定 UTC 时刻，预测目标城市位于昼/夜半球（isDaylight 确定性判题）。 */
 const QUIZ = [
-  { from: '北京', to: '纽约', utc: 12, toLat: 40.7, toLon: -74.0 },
+  { from: '北京', to: '纽约', utc: 2, toLat: 40.7, toLon: -74.0 },
   { from: '伦敦', to: '东京', utc: 0, toLat: 35.7, toLon: 139.7 },
-  { from: '开罗', to: '悉尼', utc: 20, toLat: -33.9, toLon: 151.2 },
+  { from: '开罗', to: '悉尼', utc: 10, toLat: -33.9, toLon: 151.2 },
   { from: '上海', to: '巴黎', utc: 23, toLat: 48.9, toLon: 2.35 },
   { from: '莫斯科', to: '洛杉矶', utc: 3, toLat: 34.1, toLon: -118.2 },
 ];
@@ -40,8 +46,6 @@ function wholeCountrySatisfies(f: RegionFeature | undefined, mode: 'day' | 'nigh
   return samples.every(([lon, lat]) => isDaylight(lat, lon, utc, doy) === (mode === 'day'));
 }
 
-const fmt = (h: number) => `${String(Math.floor(h)).padStart(2, '0')}:${String(Math.round((h % 1) * 60)).padStart(2, '0')}`;
-
 /** 地理实验 2 · 晨昏线：昼夜半球 + 城市灯光，时间/节气可控，时区与昼夜探究。 */
 export function DayNightScene({ active }: SceneProps) {
   const { notify, drag } = useServices();
@@ -65,6 +69,7 @@ export function DayNightScene({ active }: SceneProps) {
   const host = useRef<HTMLDivElement>(null);
   const globe = useRef<GlobeHandle>(null);
   const swipe = useRef(new SwipeDetector());
+  const swipeGraceUntil = useRef(0);
   const twoHandsDist = useRef<number | null>(null);
   const lastAim = useRef({ x: 0.5, y: 0.5 });
   const pinchAnchor = useRef<{ x: number; y: number } | null>(null);
@@ -78,18 +83,23 @@ export function DayNightScene({ active }: SceneProps) {
   const bSatisfied = useMemo(() => wholeCountrySatisfies(bFeature, bTarget.mode, utc, doy), [bFeature, bTarget.mode, utc, doy]);
   const selectedDay = selected ? isDaylight(selected.lat, selected.lon, utc, doy) : null;
   const selectedLocal = selected ? localTime(selected.lon, utc) : null;
+  // 任务 A 的题目城市：在地球上打标记（地球若被转开，学生根本看不到要验证的是哪座城市）。
+  const quizCity = task === 'A' ? { name: '', zh: quiz.to, lat: quiz.toLat, lon: quiz.toLon } : null;
 
   const emit = (intent: Parameters<typeof bus.emit>[0]['intent'], value?: string, source: Parameters<typeof bus.emit>[0]['source'] = 'mouse') =>
     bus.emit({ scene: 'geo-daynight', source, intent, phase: 'end', value });
 
   useEffect(() => { loadWorld().then(setFeatures).catch(() => notify('边界数据加载失败。')); }, [notify]);
 
-  // 时间自动流逝（演示“地球自转一天”）；setInterval 驱动，遮挡环境不冻结。
+  // 时间自动流逝（演示“地球自转一天”）；setInterval 驱动。场景隐藏期间不推进（回来再接着走）。
   useEffect(() => {
-    if (!playing) return;
+    if (!playing || !active) return;
     const timer = setInterval(() => setUtc(v => Math.round(((v + 0.1) % 24) * 100) / 100), 120);
     return () => clearInterval(timer);
-  }, [playing]);
+  }, [playing, active]);
+
+  /** 把题目城市转到镜头正前方（出题与换题时调用）。 */
+  const focusQuizCity = (city: { toLat: number; toLon: number }) => { globe.current?.flyTo(city.toLat, city.toLon); };
 
   const selectAt = (nx: number, ny: number) => {
     const picked = globe.current?.pickAt(nx, ny);
@@ -102,7 +112,7 @@ export function DayNightScene({ active }: SceneProps) {
 
   // 手势：与找国家实验同词汇——捏合点击选中、捏合拖动旋转、左右挥手惯性自转、双手张合缩放。
   useScenePolicy('geo-daynight', sample => {
-    if (sample.phase === 'cancel') { drag.current = null; pinchAnchor.current = null; swipe.current.reset(); twoHandsDist.current = null; globe.current?.freezeInertia(); return; }
+    if (sample.phase === 'cancel') { drag.current = null; pinchAnchor.current = null; swipe.current.reset(); twoHandsDist.current = null; swipeGraceUntil.current = 0; globe.current?.freezeInertia(); return; }
     if (sample.phase === 'start') {
       globe.current?.freezeInertia();
       pinchAnchor.current = { x: sample.x, y: sample.y };
@@ -110,8 +120,12 @@ export function DayNightScene({ active }: SceneProps) {
       return;
     }
     if (sample.phase === 'end') {
+      swipeGraceUntil.current = performance.now() + 1200;   // 撤手静默期（与“找国家”一致）：松开捏合后的撤手动作不算挥手
       if (drag.current?.scene === 'geo-daynight' && pinchAnchor.current &&
-          Math.hypot(sample.x - pinchAnchor.current.x, sample.y - pinchAnchor.current.y) < 0.05) selectAt(lastAim.current.x, lastAim.current.y);
+          Math.hypot(sample.x - pinchAnchor.current.x, sample.y - pinchAnchor.current.y) < 0.05) {
+        const aim = aimToCanvas(host.current, lastAim.current.x, lastAim.current.y);   // 窗口坐标 → 画布坐标
+        selectAt(aim.x, aim.y);
+      }
       drag.current = null; pinchAnchor.current = null; swipe.current.reset();
       return;
     }
@@ -121,7 +135,7 @@ export function DayNightScene({ active }: SceneProps) {
       if (twoHandsDist.current != null && Math.abs(d - twoHandsDist.current) > 0.008) globe.current?.zoom(-(d - twoHandsDist.current) * 2.4);
       twoHandsDist.current = d;
     } else twoHandsDist.current = null;
-    if (!sample.pinching) {
+    if (!sample.pinching && performance.now() >= swipeGraceUntil.current) {
       const dir = swipe.current.push(sample.x, sample.y, performance.now(), { pinching: false });
       if (dir) globe.current?.addSpin(dir === 'right' ? 1 : -1);
     } else swipe.current.reset();
@@ -149,14 +163,16 @@ export function DayNightScene({ active }: SceneProps) {
       setCompleted(false); setHint(0); setStarted(Date.now()); setPlaying(false); setUtc(12);
     }
     if (e.intent === 'predict' && task === 'A') {
-      const truth = isDaylight(quiz.toLat, quiz.toLon, quiz.utc, doy);
+      // 题面只给 UTC 时刻：按固定的春分日判题，不随学生当前选的节气变化。
+      const truth = isDaylight(quiz.toLat, quiz.toLon, quiz.utc, QUIZ_DOY);
       const ok = prediction !== '' && (prediction === 'day') === truth;
       setVerdict({ ok, answer: truth ? '白昼' : '黑夜' });
-      setUtc(quiz.utc);  // 把地球调到题目时刻，让学生亲眼验证
+      setPlaying(false); setUtc(quiz.utc); setDoy(QUIZ_DOY);  // 把地球调到题目时刻供亲眼验证
+      focusQuizCity(quiz);
       notify(ok ? '预测正确！观察晨昏线验证后，补充解释提交。' : `预测与实际不同——实际是${truth ? '白昼' : '黑夜'}。观察晨昏线，重新思考。`);
     }
     if (e.intent === 'submit') { setCompleted(true); notify(`任务已完成，用时 ${Math.round((Date.now() - started) / 1000)} 秒。`); }
-  }), [task, prediction, quiz, doy, started, notify]);
+  }), [task, prediction, quiz, started, notify]);
 
   useEffect(() => {
     if (!active) { setStalled(false); return; }
@@ -172,6 +188,12 @@ export function DayNightScene({ active }: SceneProps) {
     construct: task === 'B' ? { target: bTarget.zh, mode: bTarget.mode === 'day' ? '全境白昼' : '全境黑夜', satisfied: bSatisfied } : null,
   }));
 
+  // 滚轮缩放：React 的 onWheel 是被动监听，preventDefault 不生效，改用非被动监听接管。
+  useWheel(host, (deltaY, event) => {
+    if ((event.target as HTMLElement).closest('.globe-overlay')) return;
+    globe.current?.zoom(deltaY > 0 ? 0.2 : -0.2);
+  }, active);
+
   return <section className="panel geo-panel" hidden={!active}>
     <div className="task-head">
       <div><div className="eyebrow">地理 · 数字地球</div><h2>实验二 · 晨昏线</h2></div>
@@ -179,11 +201,11 @@ export function DayNightScene({ active }: SceneProps) {
     </div>
     <div className="presets">
       <button className={task === 'free' ? 'selected' : ''} onClick={() => { setTask('free'); emit('reset'); }}>演示模式</button>
-      <button className={task === 'A' ? 'selected' : ''} onClick={() => { setTask('A'); emit('reset'); setQuizIndex(0); }}>任务 A · 昼夜预测</button>
+      <button className={task === 'A' ? 'selected' : ''} onClick={() => { setTask('A'); emit('reset'); setQuizIndex(0); focusQuizCity(QUIZ[0]); }}>任务 A · 昼夜预测</button>
       <button className={task === 'B' ? 'selected' : ''} onClick={() => { setTask('B'); emit('reset'); setBIndex(0); }}>任务 B · 追寻白昼</button>
     </div>
     <div className="task-card">{task === 'free' ? '拖动时间滑杆或点击“播放”，观察晨昏线扫过地球、夜半球城市灯光亮起；点选国家查看当地太阳时与昼夜。'
-      : task === 'A' ? `预测：UTC ${fmt(quiz.utc)}（${quiz.from}时间参考）时，${quiz.to} 位于哪个半球？提交后地球会调到该时刻供你验证。`
+      : task === 'A' ? `预测：春分日 UTC ${fmt(quiz.utc)}（${quiz.from}时间参考）时，${quiz.to}（图中标记处）位于哪个半球？提交后地球会调到该时刻供你验证。`
       : `目标：调整 UTC 时间，使「${bTarget.zh}」${bTarget.mode === 'day' ? '全境处于白昼' : '全境处于黑夜'}；达成后补充解释并提交。`}</div>
     <div className="toolbar" style={{ marginTop: 12 }}>
       <span className="eyebrow" style={{ marginRight: 0 }}>UTC {fmt(utc)}</span>
@@ -196,9 +218,8 @@ export function DayNightScene({ active }: SceneProps) {
     <div className="geo-host" ref={host}
       onPointerDown={e => { if ((e.target as HTMLElement).closest('.globe-overlay')) return; try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* 忽略 */ } const p = canvasPos(e); pointerState.current = { down: true, moved: 0, x: p.x, y: p.y }; }}
       onPointerMove={e => { const s = pointerState.current; if (!s.down) return; const p = canvasPos(e); s.moved = Math.max(s.moved, Math.hypot(p.x - s.x, p.y - s.y)); globe.current?.applyRotate(p.x - s.x, p.y - s.y); s.x = p.x; s.y = p.y; }}
-      onPointerUp={e => { const s = pointerState.current; if (!s.down) return; s.down = false; if (s.moved < 0.02) { const p = canvasPos(e); selectAt(p.x, p.y); } }}
-      onWheel={e => { if ((e.target as HTMLElement).closest('.globe-overlay')) return; e.preventDefault(); globe.current?.zoom(e.deltaY > 0 ? 0.2 : -0.2); }}>
-      <GlobeView hostRef={host} ref={globe} features={features} selected={selected} graticule={graticule} night sunDirection={sunDir} />
+      onPointerUp={e => { const s = pointerState.current; if (!s.down) return; s.down = false; if (s.moved < 0.02) { const p = canvasPos(e); selectAt(p.x, p.y); } }}>
+      <GlobeView hostRef={host} ref={globe} features={features} selected={quizCity ?? selected} graticule={graticule} night sunDirection={sunDir} active={active} />
     </div>
     <aside className="side" style={{ marginTop: 16 }}>
       <div className="panel prediction">
@@ -211,7 +232,13 @@ export function DayNightScene({ active }: SceneProps) {
           </div>
           <button className="primary" disabled={!prediction || !!verdict} onClick={() => emit('predict', prediction === 'day' ? '白昼' : '黑夜')}>提交预测</button>
           {verdict && <p className="notice">{verdict.ok ? `✓ 正确！${quiz.to}此时确实处于${verdict.answer}。` : `✗ 实际是${verdict.answer}——看看晨昏线与${quiz.to}的位置关系。`}</p>}
-          <button onClick={() => { setQuizIndex((quizIndex + 1) % QUIZ.length); setPrediction(''); setVerdict(null); setHint(0); notify('已切换到新题目。'); }}>换一题</button>
+          <button onClick={() => {
+            // 换题 = 新的一题：作答状态与上一题的解释一并清空，否则“已完成”会一直卡住后面每一题的提交。
+            const next = (quizIndex + 1) % QUIZ.length;
+            setQuizIndex(next); setPrediction(''); setVerdict(null); setHint(0); setCompleted(false); setExplanation(''); setDoy(QUIZ_DOY);
+            focusQuizCity(QUIZ[next]);
+            notify('已切换到新题目。');
+          }}>换一题</button>
         </> : task === 'B' ? <>
           <p>{bTarget.mode === 'day' ? '☀' : '☾'} 目标国家：
             <select value={bIndex} onChange={e => { setBIndex(Number(e.target.value)); setCompleted(false); }}>{B_TARGETS.map((t, i) => <option key={t.name} value={i}>{t.zh} · {t.mode === 'day' ? '全境白昼' : '全境黑夜'}</option>)}</select>
@@ -223,7 +250,7 @@ export function DayNightScene({ active }: SceneProps) {
         <h3>② 实时观察</h3>
         <div className="big-number">{selectedLocal !== null ? fmt(selectedLocal) : fmt(utc)}<small>{selected ? `${selected.zh || '当地'}太阳时` : 'UTC'}</small></div>
         <p>{selected ? `${selected.zh}：${selectedDay ? '白昼 ☀' : '黑夜 ☾'}` : '太阳直射点 ' + subsolar.lat.toFixed(1) + '°, ' + subsolar.lon.toFixed(1) + '°'}</p>
-        <p className="help">晨昏线 = 昼夜半球分界；太阳直射点随 UTC 东移（每小时 15°）、随节气在南北回归线间移动。全部判定为离线确定性计算。</p>
+        <p className="help">晨昏线 = 昼夜半球分界；太阳直射点随 UTC 西移（每小时 15°）、随节气在南北回归线间移动。全部判定为离线确定性计算。</p>
       </div>
       <div className="panel hint">
         <h3>③ 提示与反思</h3>

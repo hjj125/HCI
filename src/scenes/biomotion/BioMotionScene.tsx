@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { bus } from '../../core/interaction';
 import type { SceneProps } from '../types';
 import { speak, useScenePolicy, useScenePosePolicy, useSceneSnapshot, useSceneVoicePolicy, useServices } from '../../core/services';
@@ -78,6 +78,7 @@ function PoseOverlay({ videoRef, landmarks, deg, side, showLabels, cameraOn }: {
     }
     if (showLabels) {
       ctx.font = '13px Inter, "Microsoft YaHei", sans-serif';
+      ctx.textAlign = 'left';                             // 角度弧线把对齐改成了 center，这里必须改回来
       const labels: [number, string][] = [[POSE.LEFT_SHOULDER, '肩关节'], [POSE.RIGHT_SHOULDER, '肩关节'], [POSE.LEFT_ELBOW, '肘关节'], [POSE.RIGHT_ELBOW, '肘关节'], [POSE.LEFT_WRIST, '腕'], [POSE.RIGHT_WRIST, '腕']];
       for (const [i, text] of labels) {
         if (landmarks[i].visibility < 0.5) continue;
@@ -88,7 +89,7 @@ function PoseOverlay({ videoRef, landmarks, deg, side, showLabels, cameraOn }: {
     }
     ctx.textAlign = 'left';
   }, [landmarks, deg, side, showLabels, cameraOn, videoRef]);
-  return <canvas ref={ref} width={960} height={540} aria-label="姿态叠加视图" />;
+  return <canvas ref={ref} width={960} height={540} aria-label="姿态叠加视图" role="img" />;
 }
 
 /** 肌肉收缩强度条。 */
@@ -102,12 +103,11 @@ function MuscleMeter({ name, intensity }: { name: string; intensity: number }) {
 
 /** 生物实验一 · 运动系统：骨架叠加摄像头，探究关节与骨骼肌协作（屈肘/伸肘）。 */
 export function BioMotionScene({ active }: SceneProps) {
-  const { notify, pauseRecognition, handVideo } = useServices();
+  const { notify, pauseRecognition, handVideo, startHand } = useServices();
   const [task, setTask] = useState<Task>('free');
   const [reading, setReading] = useState<Reading>({ landmarks: null, deg: null, side: null, framed: false });
   const [lockedDeg, setLockedDeg] = useState<number | null>(null);
   const [showLabels, setShowLabels] = useState(false);
-  const [aIndex, setAIndex] = useState(0);
   const [pred, setPred] = useState<'' | number>('');
   const [verdictA, setVerdictA] = useState<null | boolean>(null);
   const [savedC, setSavedC] = useState<{ state: string; deg: number; biceps: number; triceps: number }[]>([]);
@@ -129,25 +129,35 @@ export function BioMotionScene({ active }: SceneProps) {
   const emit = (intent: Parameters<typeof bus.emit>[0]['intent'], value?: string, source: Parameters<typeof bus.emit>[0]['source'] = 'mouse') =>
     bus.emit({ scene: 'bio-motion', source, intent, phase: 'end', value });
 
+  /** 锁定/解锁肘关节读数：值在更新器外算好——更新器里调 notify 会在渲染期间更新别的组件（StrictMode 直接报错）。 */
   const toggleLock = () => {
-    setLockedDeg(v => {
-      if (v != null) { notify('已解锁，恢复实时读数。'); return null; }
-      const stable = stabilize(hist.current, 4);
-      if (stable == null && reading.deg == null) { notify('还没有读数——让上半身入镜并弯曲手臂。'); return null; }
-      const value = stable ?? reading.deg!;
-      notify(`已锁定肘关节读数：${value.toFixed(1)}°（${flexState(value)}）`);
-      return Number(value.toFixed(1));
-    });
+    if (lockedDeg != null) { setLockedDeg(null); notify('已解锁，恢复实时读数。'); emit('point', 'unlock'); return; }
+    const stable = stabilize(hist.current, 4);
+    const value = stable ?? reading.deg;
+    if (value == null) { notify('还没有读数——让上半身入镜并弯曲手臂。'); return; }
+    setLockedDeg(Number(value.toFixed(1)));
+    notify(`已锁定肘关节读数：${value.toFixed(1)}°（${flexState(value)}）`);
+    emit('point', `lock:${value.toFixed(1)}`);
+    lastActivity.current = Date.now();
   };
 
-  // 姿态策略：肘角 + 取景判定（30Hz）。
-  const poseHist = useRef<number[]>([]);
+  // 姿态策略：肘角 + 取景判定（30Hz）。追踪断流（离开画面 / 关摄像头）时姿态回调根本不会来，
+  // 因此每次读到姿态就重置一个看门狗：600ms 没有新样本即作废读数，不把最后一帧当成“实时读数”。
+  const staleTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const readingRef = useRef(reading); readingRef.current = reading;
   useScenePosePolicy('bio-motion', sample => {
     const best = bestElbowAngle(sample.landmarks);
     const framed = upperBodyVisible(sample.landmarks);
     setReading({ landmarks: sample.landmarks, deg: best?.deg ?? null, side: best?.side ?? null, framed });
     if (best != null) { hist.current.push(best.deg); if (hist.current.length > 30) hist.current.shift(); }
+    if (staleTimer.current) clearTimeout(staleTimer.current);
+    staleTimer.current = setTimeout(() => {
+      staleTimer.current = null;
+      if (readingRef.current.landmarks) setReading({ landmarks: null, deg: null, side: null, framed: false });
+      hist.current = [];
+    }, 600);
   });
+  useEffect(() => () => { if (staleTimer.current) clearTimeout(staleTimer.current); }, []);
 
   // 手势：指向画布捏合一下（几乎未移动）= 锁定/解锁，与量角器一致。
   const pinchAnchor = useRef<{ x: number; y: number } | null>(null);
@@ -210,8 +220,8 @@ export function BioMotionScene({ active }: SceneProps) {
   const HINTS: Record<Task, string[]> = {
     free: ['站远一点让上半身入镜，弯曲手臂看肘关节角度与肌肉条变化。', '指向画布捏合一下可锁定读数。', '伸直手臂再慢慢弯——注意两条肌肉条是互补的。'],
     A: ['想想掰手腕：谁在用力？', '骨骼肌只能牵拉骨、不能推开骨——所以每个动作都需要配对肌群。', '提交后现场屈肘，看仪表验证。'],
-    B: ['大臂贴紧身体不动，只动小臂。', '手稳定后捏合一下锁定（±10° 内达成）。', '90° 时前臂与地面平行。'],
-    C: ['先屈肘锁定并保存，再伸直手臂锁定并保存。', '对比两根肌肉条：一个动作里总是一收一舒。', '想想：如果只有一组肌肉，手臂能完成屈和伸吗？'],
+    B: ['大臂贴紧身体不动，只动小臂。', '手稳定后捏合一下锁定（±10° 内达成）。', '90° 时前臂与地面平行。测的是弯得更多的那条手臂——另一只手先放下。'],
+    C: ['先屈肘锁定并保存，再伸直手臂锁定并保存（半屈 100°–160° 不计入）。', '对比两根肌肉条：一个动作里总是一收一舒。', '想想：如果只有一组肌肉，手臂能完成屈和伸吗？'],
   };
 
   return <section className="panel" hidden={!active}>
@@ -221,7 +231,7 @@ export function BioMotionScene({ active }: SceneProps) {
     </div>
     <div className="presets">
       <button className={task === 'free' ? 'selected' : ''} onClick={() => { setTask('free'); emit('reset'); }}>演示模式</button>
-      <button className={task === 'A' ? 'selected' : ''} onClick={() => { setTask('A'); emit('reset'); setAIndex(0); }}>任务 A · 肌肉协作预测</button>
+      <button className={task === 'A' ? 'selected' : ''} onClick={() => { setTask('A'); emit('reset'); }}>任务 A · 肌肉协作预测</button>
       <button className={task === 'B' ? 'selected' : ''} onClick={() => { setTask('B'); emit('reset'); }}>任务 B · 屈肘 90°</button>
       <button className={task === 'C' ? 'selected' : ''} onClick={() => { setTask('C'); emit('reset'); }}>任务 C · 屈伸对比</button>
     </div>
@@ -231,9 +241,13 @@ export function BioMotionScene({ active }: SceneProps) {
       : '分别把「屈肘」和「伸肘」锁定并保存快照，对比两次的肌肉仪表，解释为什么需要两组肌肉协作。'}</div>
     <div className="toolbar" style={{ marginTop: 12 }}>
       <button onClick={toggleLock}>{lockedDeg != null ? '解锁读数' : '锁定读数'}</button>
+      {!cameraOn && <button onClick={() => notify(startHand() ? '正在请求摄像头…' : '摄像头已在启用中。')}>开启摄像头</button>}
       <label className="small"><input type="checkbox" checked={showLabels} onChange={e => setShowLabels(e.target.checked)} /> 关节标注</label>
-      {task === 'C' && <button disabled={lockedDeg == null || savedC.length >= 2} onClick={() => { if (deg != null && flex) { const state = flex; const m = musclePair(deg); setSavedC(v => [...v.filter(x => x.state !== state), { state, deg, biceps: m.biceps, triceps: m.triceps }].slice(-2)); notify(`已保存${state}快照。`); } }}>保存当前状态快照</button>}
-      <span className="help">{reading.landmarks && !reading.framed ? '取景不完整：' : '骨架为本地实时推理，'}不录制、不保存画面</span>
+      {task === 'C' && <button disabled={lockedDeg == null || flex === '半屈' || savedC.length >= 2}
+        onClick={() => { if (deg != null && flex && flex !== '半屈') { const state = flex; const m = musclePair(deg); setSavedC(v => [...v.filter(x => x.state !== state), { state, deg, biceps: m.biceps, triceps: m.triceps }].slice(-2)); notify(`已保存${state}快照。`); lastActivity.current = Date.now(); } }}>保存当前状态快照</button>}
+      <span className="help">{task === 'C' && lockedDeg != null && flex === '半屈'
+        ? '半屈（100°–160°）不计入对比：再把手臂伸直一些（≥160°）或弯曲一些（≤100°）后锁定保存。'
+        : `${reading.landmarks && !reading.framed ? '取景不完整：' : '骨架为本地实时推理，'}不录制、不保存画面`}</span>
     </div>
     <div className="fn-host">
       <PoseOverlay videoRef={videoRef} landmarks={reading.landmarks} deg={deg} side={reading.side} showLabels={showLabels} cameraOn={cameraOn} />
@@ -244,10 +258,12 @@ export function BioMotionScene({ active }: SceneProps) {
         {task === 'A' ? <>
           <p className="help">屈肘时，肱二头肌与肱三头肌的状态是？</p>
           <div className="chips" style={{ gridTemplateColumns: '1fr' }}>
-            {A_OPTIONS.map((opt, i) => <button key={i} disabled={!!verdictA} className={pred === i ? 'selected' : ''} onClick={() => setPred(i)}>{opt}</button>)}
+            {A_OPTIONS.map((opt, i) => <button key={i} aria-pressed={pred === i} disabled={!!verdictA} className={pred === i ? 'selected' : ''} onClick={() => setPred(i)}>{opt}</button>)}
           </div>
-          <button className="primary" disabled={pred === '' || !!verdictA} onClick={() => emit('predict')}>提交预测</button>
+          <button className="primary" disabled={pred === '' || !!verdictA} onClick={() => emit('predict', pred === '' ? undefined : String(pred))}>提交预测</button>
           {verdictA !== null && <p className="notice">{verdictA ? '✓ 正确！现场屈肘，看②的肌肉仪表验证。' : '✗ 正确答案是「肱二头肌收缩 · 肱三头肌舒张」——现场屈肘验证。'}</p>}
+          {/* 答错后要有退路：判断已揭晓，重新选一遍没意义，但可以重来一次再想想。 */}
+          {verdictA === false && <button onClick={() => { setPred(''); setVerdictA(null); notify('重新作答：先想清楚谁在用力，再提交。'); }}>再答一次</button>}
         </> : task === 'B' ? <>
           <p>目标：肘关节 <b>{B_TARGET}°</b>（±10°）</p>
           <p className={bSatisfied ? 'notice' : 'help'}>{bSatisfied ? `✓ 达成！锁定读数 ${lockedDeg?.toFixed(1)}°。补充解释后提交。` : lockedDeg != null ? `锁定 ${lockedDeg?.toFixed(1)}°，还差 ${Math.abs(lockedDeg - B_TARGET).toFixed(1)}°——解锁微调再试。` : '摆好动作后点“锁定读数”。'}</p>

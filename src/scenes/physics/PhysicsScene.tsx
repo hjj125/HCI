@@ -21,11 +21,19 @@ const PREDICTIONS = [
   { id: 'faster', text: '越来越快' },
 ];
 type Snap = { label: string; trail: Vec2[]; finalSpeed: number; displacement: number };
+type Task = 'free' | 'A' | 'B' | 'C' | 'game';
+
+/** 两条轨迹是否（近似）重合：任务 C 不接受把同一条轨迹存两遍充当“对比”。 */
+const sameTrail = (a: Vec2[], b: Vec2[]) => a.length === b.length && a.every(([x, y], i) => Math.hypot(x - b[i][0], y - b[i][1]) < 0.05);
 
 /** 物理场景插件：力与运动——拖动力矢量改变大小/方向，确定性牛顿仿真验证预测。 */
 export function PhysicsScene({ active }: SceneProps) {
   const { notify, drag } = useServices();
-  const [task, setTask] = useState<'free' | 'A' | 'B' | 'C' | 'game'>('free');
+  const [task, setTask] = useState<Task>('free');
+  // 同步镜像当前任务：切任务的同一个事件里就要按“新任务”重置，而订阅者手里的 task 闭包还是旧的。
+  const taskRef = useRef<Task>('free');
+  /** 切换任务：先记下新任务再发重置（任务 B 的初态是静止，其余任务是 1.5 m/s）。 */
+  const switchTask = (t: Task) => { taskRef.current = t; setTask(t); emit('reset'); };
   const [body, setBody] = useState<Body>(INITIAL);
   const [force, setForce] = useState<Force>(DEFAULT_FORCE);
   const [running, setRunning] = useState(false);
@@ -35,18 +43,21 @@ export function PhysicsScene({ active }: SceneProps) {
   const [observed, setObserved] = useState<string | null>(null);
   const [explanation, setExplanation] = useState('');
   const [completed, setCompleted] = useState(false);
+  const [turnedIn, setTurnedIn] = useState(false); // 观察解释已提交（completed 只表示任务结果已达成，两者不是一回事）
   const [hint, setHint] = useState(0);
   const [history, setHistory] = useState<Force[]>([]);
   const [snaps, setSnaps] = useState<Snap[]>([]);
-  // 挑战模式 · 星际巡游：按顺序收集途经点后进入终点；计时从首次运行累计。
+  // 挑战模式 · 星际巡游：按顺序收集途经点后进入终点；计时从首次运行累计（暂停不清零），
+  // 出界或提前进入终点即本局失败。
   const [waypoints, setWaypoints] = useState<[number, number][]>(() => makeWaypoints(3));
   const [collected, setCollected] = useState(0);
   const [attempts, setAttempts] = useState(0);
   const [gameStats, setGameStats] = useState<{ outcome: 'win' | 'out' | 'early'; seconds: number; thrusts: number; attempts: number } | null>(null);
+  const [gameLive, setGameLive] = useState(false); // 本局已开跑且未结束：暂停后“开始”=原地继续
   /** 再试一次：同一星图，清空进度与计时。 */
   const retryGame = () => {
     collectedRef.current = 0; attemptsRef.current = 0; thrustsRef.current = 0;
-    setCollected(0); setAttempts(0); setGameStats(null); setCompleted(false);
+    setCollected(0); setAttempts(0); setGameStats(null); setCompleted(false); setGameLive(false);
     runSeconds.current = 0;
     const s0 = { x: GAME_START[0], y: GAME_START[1], vx: 0, vy: 0 };
     setBody(s0); setTrail([[s0.x, s0.y]]); setRunning(false);
@@ -60,6 +71,9 @@ export function PhysicsScene({ active }: SceneProps) {
   const lastActivity = useRef(Date.now());
   const canvas = useRef<HTMLCanvasElement>(null);
   const runSeconds = useRef(0);
+  // 本轮运行起跑时的力（任务 C 的快照标签据此书写，不用保存那一刻可能已被拖动的力）。
+  const runForce = useRef<Force>(DEFAULT_FORCE);
+  const runForceAdjusted = useRef(false); // 运行途中拖动过力矢量
   const live = useRef({ body, force, task, waypoints: waypoints as [number, number][] });
   live.current = { body, force, task, waypoints };
   // 游戏进度以 ref 为准（仿真循环内同步读写，绕开 React 批处理时序）。
@@ -70,16 +84,18 @@ export function PhysicsScene({ active }: SceneProps) {
     bus.emit({ scene: 'physics', source, intent, phase: 'end', value });
 
   const resetRun = (keepForce = true) => {
-    runSeconds.current = 0; setRunning(false); setBody(INITIAL);
-    setTrail([[INITIAL.x, INITIAL.y]]); setObserved(null); setCompleted(false);
+    const b0 = taskRef.current === 'B' ? REST : INITIAL;
+    runSeconds.current = 0; setRunning(false); setBody(b0);
+    setTrail([[b0.x, b0.y]]); setObserved(null); setCompleted(false);
     if (!keepForce) setForce(DEFAULT_FORCE);
   };
 
   // 仿真循环：固定步长推进，任务 A/B 有时限，出可见观测区即停。
   // 用 setInterval 而非 requestAnimationFrame 驱动：页面被遮挡时渲染器会冻结 rAF
   // （visibilityState 仍为 visible），仿真会无声停摆；定时器不受渲染节流影响。
+  // 场景切到后台（active=false）时整段停掉：否则隐藏场景照跑，还会把“时间到”之类的提示弹到别的场景里。
   useEffect(() => {
-    if (!running) return;
+    if (!running || !active) return;
     let last = performance.now(), acc = 0;
     const timer = setInterval(() => {
       acc += Math.min(performance.now() - last, 100); last = performance.now();
@@ -89,7 +105,7 @@ export function PhysicsScene({ active }: SceneProps) {
         const next = step(s.body, s.task === 'A' ? { magnitude: 0, angle: s.force.angle } : s.force, 1 / 60);
         runSeconds.current += 1 / 60;
         if (s.task === 'game') {
-          // 顺序收集途经点 → 终点；出界送回起点（计时继续，天然惩罚）。
+          // 顺序收集途经点 → 终点；出界或提前进终点 = 本局失败（“再试一次”从起点重来、计时清零）。
           const g = gameRef.current;
           if (g.collected < g.waypoints.length) {
             const wp = g.waypoints[g.collected];
@@ -101,7 +117,7 @@ export function PhysicsScene({ active }: SceneProps) {
                 : '途经点 ' + collectedRef.current + ' ✓ 已收集');
             }
           } else if (inTarget(next, GAME_GOAL)) {
-            setRunning(false); setCompleted(true);
+            setRunning(false); setCompleted(true); setGameLive(false);
             const stats = { outcome: 'win' as const, seconds: runSeconds.current, thrusts: thrustsRef.current, attempts: attemptsRef.current };
             setGameStats(stats);
             notify('🏁 挑战成功！用时 ' + stats.seconds.toFixed(1) + ' 秒，施力 ' + stats.thrusts + ' 次');
@@ -109,13 +125,14 @@ export function PhysicsScene({ active }: SceneProps) {
           }
           if (next.x < -0.8 || next.x > 20.8 || next.y < -0.8 || next.y > 10.8) {
             attemptsRef.current += 1;
-            setRunning(false); setCompleted(true);
+            // 失败不算“任务完成”：学生还要重来或提交解释，completed 留给通关之后。
+            setRunning(false); setGameLive(false);
             setGameStats({ outcome: 'out', seconds: runSeconds.current, thrusts: thrustsRef.current, attempts: attemptsRef.current });
             notify('💥 挑战失败：探测器漂出观测区。可“再试一次”（同一星图）');
             return;
           }
           if (inTarget(next, GAME_GOAL)) {
-            setRunning(false); setCompleted(true);
+            setRunning(false); setGameLive(false);
             setGameStats({ outcome: 'early', seconds: runSeconds.current, thrusts: thrustsRef.current, attempts: attemptsRef.current });
             notify('💥 挑战失败：还有 ' + (g.waypoints.length - g.collected) + ' 个信标未收集。须按顺序收集全部信标后再进入终点。');
             return;
@@ -145,7 +162,7 @@ export function PhysicsScene({ active }: SceneProps) {
       }
     }, 16);
     return () => clearInterval(timer);
-  }, [running, prediction, notify]);
+  }, [running, active, prediction, notify]);
 
   // 世界坐标 ↔ 画布坐标（世界 22×13 m 视野，中心 (10,5)）。
   const view = () => {
@@ -207,6 +224,7 @@ export function PhysicsScene({ active }: SceneProps) {
         setForce(pointerToForce(e.position.x, e.position.y));
       if (e.phase === 'end' && drag.current?.scene === 'physics') {
         if (task === 'game') thrustsRef.current += 1; // 一次拖拽释放 = 一次施力
+        if (running) runForceAdjusted.current = true;
         const before = drag.current.initial;
         if (before) setHistory(v => [...v, { magnitude: before.magnitude, angle: before.angle }].slice(-30));
         drag.current = null;
@@ -217,15 +235,22 @@ export function PhysicsScene({ active }: SceneProps) {
     if (e.intent === 'run') {
       if (task === 'A' && !submitted) { notify('任务 A：先提交预测，再运行验证。'); return; }
       if (task === 'game' && gameStats) { notify('本局已结束：失败点“再试一次”，或换一张星图。'); return; }
-      const start = task === 'game' ? { x: GAME_START[0], y: GAME_START[1], vx: 0, vy: 0 } : task === 'B' ? REST : INITIAL;
-      runSeconds.current = 0; setBody(start); setTrail([[start.x, start.y]]); setObserved(null); setCompleted(false); setRunning(true);
+      // 挑战模式暂停后“开始”= 原地继续：位置、已收集信标与计时全部保留（计时从首次“开始”累计）。
+      const resume = task === 'game' && gameLive;
+      if (!resume) {
+        const start = task === 'game' ? { x: GAME_START[0], y: GAME_START[1], vx: 0, vy: 0 } : task === 'B' ? REST : INITIAL;
+        runSeconds.current = 0; setBody(start); setTrail([[start.x, start.y]]);
+      }
+      setObserved(null); setCompleted(false); setRunning(true);
+      if (task === 'game') setGameLive(true);
+      runForce.current = { ...force }; runForceAdjusted.current = false;
     }
     if (e.intent === 'pause') setRunning(false);
     if (e.intent === 'reset') {
-      resetRun(false); setPrediction(''); setSubmitted(false); setExplanation(''); setHint(0); setSnaps([]); setHistory([]); setStarted(Date.now()); setStalled(false);
-      if (task === 'game') {
+      resetRun(false); setPrediction(''); setSubmitted(false); setExplanation(''); setTurnedIn(false); setHint(0); setSnaps([]); setHistory([]); setStarted(Date.now()); setStalled(false);
+      if (taskRef.current === 'game') {
         collectedRef.current = 0; attemptsRef.current = 0; thrustsRef.current = 0;
-        setCollected(0); setAttempts(0); setGameStats(null); setWaypoints(makeWaypoints(3));
+        setCollected(0); setAttempts(0); setGameStats(null); setGameLive(false); setWaypoints(makeWaypoints(3));
         const s0 = { x: GAME_START[0], y: GAME_START[1], vx: 0, vy: 0 };
         setBody(s0); setTrail([[s0.x, s0.y]]);
       }
@@ -237,15 +262,17 @@ export function PhysicsScene({ active }: SceneProps) {
     }
     if (e.intent === 'predict') { setSubmitted(true); notify('预测已记录。现在点击“开始”，观察 5 秒后发生了什么。'); }
     if (e.intent === 'hint') setHint(v => Math.min(3, v + 1));
-    if (e.intent === 'submit') { setCompleted(true); notify(`任务已完成，用时 ${Math.round((Date.now() - started) / 1000)} 秒。可导出过程记录。`); }
-  }), [task, submitted, force, history, body, started, prediction, notify]);
+    if (e.intent === 'submit') { setCompleted(true); setTurnedIn(true); notify(`任务已完成，用时 ${Math.round((Date.now() - started) / 1000)} 秒。可导出过程记录。`); }
+  }), [task, submitted, force, history, body, started, prediction, notify, gameStats, gameLive]);
 
-  // 空格 = 开始/暂停（键盘备用路径）。
+  // 空格 = 开始/暂停（键盘备用路径）。焦点落在按钮/输入框上时让位给控件自身：
+  // 浏览器对空格本身有默认动作（触发按钮），两个动作叠加会互相抵消或误触任务页签。
   useEffect(() => {
     if (!active) return;
     const handler = (e: KeyboardEvent) => {
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement || e.target instanceof HTMLSelectElement) return;
-      if (e.code === 'Space') { e.preventDefault(); emit(running ? 'pause' : 'run', undefined, 'keyboard'); }
+      if (e.code !== 'Space' || e.repeat) return;
+      if (e.target instanceof Element && e.target.closest('button, a, input, textarea, select, [role="button"]')) return;
+      e.preventDefault(); emit(running ? 'pause' : 'run', undefined, 'keyboard');
     };
     window.addEventListener('keydown', handler);
     return () => window.removeEventListener('keydown', handler);
@@ -332,11 +359,16 @@ export function PhysicsScene({ active }: SceneProps) {
   }, [active, body, force, trail, task]);
 
   const lockedA = task === 'A' && !submitted;
-  const snapLabel = `F=${force.magnitude.toFixed(1)}N@${Math.round(force.angle)}°`;
+  // 结果达成 = 可以提交解释：A 看过验证、B 进了目标区、C 存了两条轨迹、挑战须通关（失败不算）。
+  const ready = task === 'A' ? submitted && !!observed : task === 'B' ? completed : task === 'C' ? snaps.length === 2 : gameStats?.outcome === 'win';
   const saveSnap = () => {
-    const displacement = Math.hypot(body.x - INITIAL.x, body.y - INITIAL.y);
-    setSnaps(v => [...v, { label: snapLabel, trail: [...trail], finalSpeed: speed(body), displacement }]);
-    notify(`已保存轨迹 ${snaps.length + 1}：${snapLabel}。`);
+    const displacement = Math.hypot(body.x - INITIAL.x, body.y - INITIAL.y), finalSpeed = speed(body);
+    // 标签写本轮起跑时的力；途中拖过力就注明“起始”，不拿保存那一刻的力冒充。
+    const f = runForce.current;
+    const label = `${runForceAdjusted.current ? '起始 ' : ''}F=${f.magnitude.toFixed(1)}N@${Math.round(f.angle)}°`;
+    if (snaps.length === 1 && sameTrail(snaps[0].trail, trail)) { notify('这条轨迹与轨迹 1 相同——换一个力矢量再跑一次。'); return; }
+    setSnaps(v => [...v, { label, trail: [...trail], finalSpeed, displacement }]);
+    notify(`已保存轨迹 ${snaps.length + 1}：${label}。`);
   };
 
   return <section className="panel physics-panel" hidden={!active}>
@@ -345,33 +377,35 @@ export function PhysicsScene({ active }: SceneProps) {
       <button onClick={() => emit('reset')}>重置任务</button>
     </div>
     <div className="presets">
-      <button className={task === 'free' ? 'selected' : ''} onClick={() => { setTask('free'); emit('reset'); }}>演示模式</button>
-      <button className={task === 'A' ? 'selected' : ''} onClick={() => { setTask('A'); emit('reset'); }}>任务 A · 预测验证</button>
-      <button className={task === 'B' ? 'selected' : ''} onClick={() => { setTask('B'); emit('reset'); }}>任务 B · 抵达目标</button>
-      <button className={task === 'C' ? 'selected' : ''} onClick={() => { setTask('C'); emit('reset'); }}>任务 C · 轨迹对比</button>
-      <button className={task === 'game' ? 'selected' : ''} onClick={() => { setTask('game'); setTimeout(() => emit('reset'), 0); }}>挑战 · 星际巡游</button>
+      <button className={task === 'free' ? 'selected' : ''} onClick={() => switchTask('free')}>演示模式</button>
+      <button className={task === 'A' ? 'selected' : ''} onClick={() => switchTask('A')}>任务 A · 预测验证</button>
+      <button className={task === 'B' ? 'selected' : ''} onClick={() => switchTask('B')}>任务 B · 抵达目标</button>
+      <button className={task === 'C' ? 'selected' : ''} onClick={() => switchTask('C')}>任务 C · 轨迹对比</button>
+      <button className={task === 'game' ? 'selected' : ''} onClick={() => switchTask('game')}>挑战 · 星际巡游</button>
     </div>
     <div className="task-card">{task === 'free' ? '教师演示：拖动红色力矢量改变大小与方向，点击开始观察速度（绿）如何响应；不施力时保持匀速直行。'
       : task === 'A' ? '探测器正以 1.5 m/s 向右匀速航行，本任务中力恒为零。预测：5 秒后它会怎样？提交后运行验证。'
       : task === 'B' ? `探测器从静止出发（初速 0）。目标：调整力矢量，让它在 ${TASK_B_SECONDS} 秒内进入琥珀色目标区（半径 1 m）。`
-      : task === 'game' ? '按 ①→②→③ 顺序收集全部信标，最后进入终点传送门。计时从首次“开始”累计，出界送回起点但计时不停。'
+      : task === 'game' ? '按 ①→②→③ 顺序收集全部信标，最后进入终点传送门。计时从首次“开始”累计到进入终点，暂停不清零；出界或提前进入终点都算本局失败。'
       : '用不同施力方案各跑一次，保存两条轨迹并排比较，解释力如何造成差异。'}</div>
     <div className="slide-controls" style={{ marginTop: 14 }}>
-      <button className="primary" style={{ width: 'auto' }} disabled={lockedA} onClick={() => emit(running ? 'pause' : 'run')}>{running ? '暂停' : '开始'}</button>
+      <button className="primary" style={{ width: 'auto' }} disabled={lockedA} onClick={() => emit(running ? 'pause' : 'run')}>{running ? '暂停' : task === 'game' && gameLive ? '继续' : '开始'}</button>
       <button onClick={() => emit('pause')} disabled={!running}>停止</button>
       <button disabled={!history.length} onClick={() => emit('undo')}>撤销操作</button>
       <span className="help" style={{ alignSelf: 'center' }}>空格=开始/暂停；语音“开始/暂停/重置”同样可用{running ? ` · 已运行 ${runSeconds.current.toFixed(1)} s` : ''}</span>
     </div>
     <canvas ref={canvas} width={960} height={560} aria-label="力与运动仿真视图"
       onPointerDown={e => {
-        if (task === 'A') return;
+        if (e.button !== 0 || e.isPrimary === false || task === 'A') return; // 只认左键/主指针
         const head = headCanvas(), r = e.currentTarget.getBoundingClientRect();
         const px = e.clientX - r.left, py = e.clientY - r.top;
-        if (Math.hypot(px - (head.x * r.width) / e.currentTarget.width, py - (head.y * r.height) / e.currentTarget.height) < 40)
+        if (Math.hypot(px - (head.x * r.width) / e.currentTarget.width, py - (head.y * r.height) / e.currentTarget.height) < 40) {
+          try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* 合成事件没有活动指针 */ }
           bus.emit({ scene: 'physics', source: 'mouse', intent: 'drag', phase: 'start', position: { x: px / r.width, y: py / r.height } });
+        }
       }}
       onPointerMove={e => {
-        if (drag.current?.scene !== 'physics') return;
+        if (drag.current?.scene !== 'physics' || e.isPrimary === false) return;
         const r = e.currentTarget.getBoundingClientRect();
         bus.emit({ scene: 'physics', source: 'mouse', intent: 'drag', phase: 'update', position: { x: (e.clientX - r.left) / r.width, y: (e.clientY - r.top) / r.height } });
       }}
@@ -420,8 +454,9 @@ export function PhysicsScene({ active }: SceneProps) {
         <button onClick={() => emit('hint')}>请求提示 {hint}/3</button>
         <p>{HINTS[hint]}</p>
         {stalled && <p className="notice">已经停留超过 60 秒没有新操作。可以先自己再试一次，也可以点上面的“请求提示”。</p>}
-        <textarea className="reflection" aria-label="物理观察解释" rows={3} value={explanation} placeholder="你观察到什么？力和速度是什么关系？" onChange={e => setExplanation(e.target.value)} />
-        {task !== 'free' && <button className="primary" disabled={!explanation.trim() || (task === 'A' ? !submitted || !observed : task === 'B' ? !completed : task === 'C' ? snaps.length < 2 : false) || (completed && task !== 'A' && task !== 'B')} onClick={() => emit('submit', explanation)}>{completed ? '任务已完成 ✓' : '提交观察解释'}</button>}
+        <textarea className="reflection" aria-label="物理观察解释" rows={3} value={explanation} placeholder="你观察到什么？力和速度是什么关系？"
+          onFocus={() => { lastActivity.current = Date.now(); }} onChange={e => { lastActivity.current = Date.now(); setExplanation(e.target.value); }} />
+        {task !== 'free' && <button className="primary" disabled={!explanation.trim() || !ready || turnedIn} onClick={() => emit('submit', explanation)}>{turnedIn ? '任务已完成 ✓' : '提交观察解释'}</button>}
       </div>
     </aside>
   </section>;

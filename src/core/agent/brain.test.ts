@@ -61,6 +61,15 @@ describe('灵犀规则策略 · 分子搭建', () => {
     expect(plan?.offer?.steps.some(s => s.op === 'demo' && s.script === 'demo-water')).toBe(true);
   });
 
+  it('任务 B 刚进入 / 正在动手（未停手 20 秒）→ 不打扰', () => {
+    const snapshot = {
+      task: 'B', completed: false, atomCount: 1, errors: [],
+      construct: { target: 'H2O', satisfied: false },
+    };
+    expect(decideRules(perception('chem-molecule', snapshot))).toBeNull();
+    expect(decideRules(perception('chem-molecule', snapshot, 19_000))).toBeNull();
+  });
+
   it('任务 B 已达成 → 不再提议', () => {
     const plan = decideRules(perception('chem-molecule', {
       task: 'B', completed: false, atomCount: 3, errors: [],
@@ -138,19 +147,33 @@ describe('灵犀规则策略 · 函数绘图', () => {
     expect(plan?.say).toContain('从画布最左一路扫到最右');
   });
 
-  it('任务 B 多笔未达成 → 提议看灵犀改一遍', () => {
+  it('早先认出过、之后连续两笔被拒识 → 同样给绘制要领', () => {
+    const plan = decideRules(perception('functions', {
+      task: 'free', completed: false, strokes: 4, rejectStreak: 2, lastFit: { family: 'linear', rmse: 0.05 },
+    }));
+    expect(plan?.key).toBe('functions-advise');
+  });
+
+  it('任务 B 多笔未达成且停手 → 提议看灵犀改一遍', () => {
     const plan = decideRules(perception('functions', {
       task: 'B', completed: false, strokes: 3, lastFit: { family: 'linear', rmse: 0.05 },
       construct: { target: '开口向上的碗', satisfied: false },
-    }));
+    }, 16_000));
     expect(plan?.offer?.steps.some(s => s.op === 'demo' && s.script === 'draw-target')).toBe(true);
+  });
+
+  it('任务 B 刚画完一笔（未停手）→ 不立刻打扰', () => {
+    expect(decideRules(perception('functions', {
+      task: 'B', completed: false, strokes: 3, lastFit: { family: 'linear', rmse: 0.05 },
+      construct: { target: '开口向上的碗', satisfied: false },
+    }))).toBeNull();
   });
 
   it('任务 B 有拟合但不匹配 → 点出最近一笔的族别差异', () => {
     const plan = decideRules(perception('functions', {
       task: 'B', completed: false, strokes: 2, lastFit: { family: 'linear', rmse: 0.04 },
       construct: { target: '开口向上的碗', satisfied: false },
-    }));
+    }, 16_000));
     expect(plan?.key).toBe('functions-demo-b');
     expect(plan?.say).toContain('直线');
     expect(plan?.say).toContain('开口向上的碗');

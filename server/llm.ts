@@ -10,6 +10,20 @@ import type { Plugin, Connect } from 'vite';
  */
 export type ChatMessage = { role: 'user' | 'assistant'; content: string };
 
+/** 对话历史消毒：只保留 role 合法、content 为非空字符串的条目（丢弃 system 角色与畸形条目），单条截断。
+ *  畸形条目若进了上游请求，会在 content.slice 处抛错——表现为“扣了当日额度却只收到一条中断”。 */
+function sanitizeHistory(list: unknown): ChatMessage[] {
+  if (!Array.isArray(list)) return [];
+  const out: ChatMessage[] = [];
+  for (const m of list.slice(-10)) {
+    if (!m || typeof m !== 'object') continue;
+    const { role, content } = m as { role?: unknown; content?: unknown };
+    if ((role === 'user' || role === 'assistant') && typeof content === 'string' && content.trim())
+      out.push({ role, content: content.slice(0, 1000) });
+  }
+  return out;
+}
+
 function readEnv(key: string): string | undefined {
   if (process.env[key]) return process.env[key];
   try {
@@ -132,6 +146,13 @@ type AgentBody = {
   history?: ChatMessage[];
 };
 
+/** 灵犀事件行消毒：只保留对象条目（null、数组、标量会在拼接上下文时抛错——而那里在 try 之外，
+ *  一旦抛错既不回包也不结束响应，学生端只能等到超时，当日额度却已经扣掉）。 */
+function sanitizeEvents(list: unknown): AgentEventLine[] {
+  if (!Array.isArray(list)) return [];
+  return list.slice(-12).filter((e): e is AgentEventLine => !!e && typeof e === 'object' && !Array.isArray(e));
+}
+
 /** 灵犀请求的上下文块：只有快照元数据、语义事件与提问文本（不含摄像头画面与音频）。 */
 export function agentUserContent(b: AgentBody): string {
   const events = b.events.slice(-12)
@@ -172,7 +193,8 @@ export function createLlmMiddleware(
     // 兼容挂载时已剥前缀（/chat）与全路径（/api/llm/chat）两种形式。
     // /chat：流式讲解；/capital：一次性首都坐标查询；/agent：灵犀教学智能体（同一限流与额度）。
     if (req.method !== 'POST' || (!url.pathname.endsWith('/chat') && !url.pathname.endsWith('/capital') && !url.pathname.endsWith('/agent'))) { send(400, { error: '无效的 AI 请求。' }); return; }
-    const apiKey = readEnv('DEEPSEEK_API_KEY');
+    // options.apiKey 供测试注入；未提供时回退到 .env（生产路径）。
+    const apiKey = options.apiKey ?? readEnv('DEEPSEEK_API_KEY');
     const askCap = options.askCapital ?? askCapital;
     if (!apiKey) { send(503, { configured: false, error: 'AI 讲解未配置：请在项目根目录 .env 填入 DEEPSEEK_API_KEY 并重启服务（见 README）。' }); return; }
     if (Date.now() - lastCall < 800) { send(429, { error: '请求过于频繁，请稍候。' }); return; }
@@ -190,17 +212,18 @@ export function createLlmMiddleware(
       if (isAgent) {
         agentBody = {
           scene: String(parsed.scene ?? '').slice(0, 40),
-          sceneTitle: String(parsed.sceneTitle ?? '').slice(0, 40) || '课堂实验',
+          // 标题来自客户端，会拼进系统提示词：去掉包裹符与换行，免得被用来改写人设。
+          sceneTitle: String(parsed.sceneTitle ?? '').replace(/[「」\r\n]/g, '').slice(0, 40) || '课堂实验',
           mode: parsed.mode === 'narrate' ? 'narrate' : 'ask',
           snapshot: parsed.snapshot && typeof parsed.snapshot === 'object' && !Array.isArray(parsed.snapshot) ? parsed.snapshot : {},
-          events: Array.isArray(parsed.events) ? parsed.events.slice(-12) : [],
+          events: sanitizeEvents(parsed.events),
           question: parsed.question ? String(parsed.question).slice(0, 500) : undefined,
-          history: Array.isArray(parsed.history) ? parsed.history.slice(-10) : [],
+          history: sanitizeHistory(parsed.history),
         };
       } else {
         region = String(parsed.region ?? '').slice(0, 80);
         continent = String(parsed.continent ?? '该大洲').slice(0, 40);
-        if (Array.isArray(parsed.messages)) messages = parsed.messages.slice(-10);
+        messages = sanitizeHistory(parsed.messages);
       }
     } catch { /* 保持默认 */ }
     if (isAgent) {
@@ -226,11 +249,12 @@ export function createLlmMiddleware(
     res.setHeader('X-Accel-Buffering', 'no');
     res.statusCode = 200;
     const agentFn = options.agentStream ?? callLingXiStream;
-    const upstream = agentBody
-      ? agentFn(agentSystemPrompt(agentBody.mode, agentBody.sceneTitle),
-        [...(agentBody.history ?? []), { role: 'user', content: agentUserContent(agentBody) }], apiKey)
-      : stream(region, continent, messages, apiKey);
     try {
+      // 上下文拼接与上游调用都放在 try 里：任何一步出错都以一条 SSE 错误事件收尾并结束响应，不让请求悬空。
+      const upstream = agentBody
+        ? agentFn(agentSystemPrompt(agentBody.mode, agentBody.sceneTitle),
+          [...(agentBody.history ?? []), { role: 'user', content: agentUserContent(agentBody) }], apiKey)
+        : stream(region, continent, messages, apiKey);
       for await (const delta of upstream) {
         res.write(`data: ${JSON.stringify({ delta })}\n\n`);
       }

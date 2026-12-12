@@ -85,4 +85,41 @@ describe('闭环搭建规划器（buildPlanner）', () => {
     expect(pred.valid).toBe(true);
     expect(pred.touchedSummary).toBe('O#1 键 2/2');
   });
+
+  it('学生插手连错键（水演示中途出现 H–H）：先拆目标里没有的键，再自适应补齐', () => {
+    const goal = goalFromSpec(MOLECULE_DEMOS['demo-water']);
+    // O 已连上一个 H；学生在演示间隙把两个氢连成了 H–H（两个氢因此超价）
+    const atoms: Atom[] = [{ id: 1, el: 'O' }, { id: 2, el: 'H' }, { id: 3, el: 'H' }];
+    const bonds: Bond[] = [{ a: 1, b: 2, order: 1 }, { a: 2, b: 3, order: 1 }];
+    expect(planBuild(goal, atoms, bonds)[0]).toEqual({ kind: 'unbond', a: 2, b: 3 });
+    const pred = predictState(atoms, bonds, { kind: 'unbond', a: 2, b: 3 });
+    expect(pred.touchedSummary).toBe('H#2 键 1/1');
+    const r = runPlanner(goal, atoms, bonds);
+    expect(r.log.some(a => a.kind === 'unbond')).toBe(true);
+    expect(validateMolecule(r.atoms, r.bonds).ok).toBe(true);
+    expect(molecularFormula(r.atoms)).toBe('H2O');
+  });
+
+  it('键级过高（学生把 O–H 升成了双键）：先断开，再按目标键级重连', () => {
+    const goal = goalFromSpec(MOLECULE_DEMOS['demo-water']);
+    const atoms: Atom[] = [{ id: 1, el: 'O' }, { id: 2, el: 'H' }, { id: 3, el: 'H' }];
+    const bonds: Bond[] = [{ a: 1, b: 2, order: 2 }, { a: 1, b: 3, order: 1 }];
+    const plan = planBuild(goal, atoms, bonds);
+    expect(plan[0]).toEqual({ kind: 'unbond', a: 1, b: 2 });
+    expect(plan[1]).toEqual({ kind: 'bond', a: 1, b: 2, order: 1 });   // 拆掉后容量释放，同一份计划里补回单键
+    const r = runPlanner(goal, atoms, bonds);
+    expect(validateMolecule(r.atoms, r.bonds).ok).toBe(true);
+    expect(r.bonds.every(b => b.order === 1)).toBe(true);
+  });
+
+  it('错键占着价数时，目标键不会被“容量不足”永久跳过（最终收敛到目标）', () => {
+    const goal = goalFromSpec(MOLECULE_DEMOS['demo-methane']);
+    // 甲烷目标：C 连 4 个 H。学生把 H 之间连了一圈（每个 H 已满价），目标的 C–H 因容量不足连不上。
+    const atoms: Atom[] = [{ id: 1, el: 'C' }, { id: 2, el: 'H' }, { id: 3, el: 'H' }, { id: 4, el: 'H' }, { id: 5, el: 'H' }];
+    const bonds: Bond[] = [{ a: 2, b: 3, order: 1 }, { a: 4, b: 5, order: 1 }];
+    const r = runPlanner(goal, atoms, bonds);
+    expect(r.log.filter(a => a.kind === 'unbond').length).toBe(2);
+    expect(validateMolecule(r.atoms, r.bonds).ok).toBe(true);
+    expect(molecularFormula(r.atoms)).toBe('CH4');
+  });
 });

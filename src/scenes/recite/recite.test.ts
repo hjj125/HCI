@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { alignTexts, score, normalize } from './recite';
+import { alignTexts, mistakeChars, score, normalize } from './recite';
 import { POEMS, poemText } from './poems';
 
 describe('背诵镜内核 · 字符对齐', () => {
@@ -42,6 +42,32 @@ describe('背诵镜内核 · 字符对齐', () => {
     expect(units.every(u => u.status === 'match')).toBe(true);
     const oneShort = alignTexts('鹅鹅鹅', '鹅鹅');
     expect(score(oneShort).missing).toEqual(['鹅']);
+  });
+});
+
+describe('背诵镜内核 · 阿拉伯数字归一化', () => {
+  it('转写把“三千尺”“九天”写成 3000/9，仍与原文逐字对上', () => {
+    const line = '飞流直下三千尺疑是银河落九天';
+    const heard = '飞流直下3000尺疑是银河落9天';
+    expect(normalize(heard)).toBe(line);
+    expect(score(alignTexts(line, heard)).completeness).toBe(1);
+  });
+  it('常见整数读法：10→十、12→十二、100→一百、10000→一万、105→一百零五', () => {
+    expect(normalize('10')).toBe('十');
+    expect(normalize('12')).toBe('十二');
+    expect(normalize('100')).toBe('一百');
+    expect(normalize('10000')).toBe('一万');
+    expect(normalize('105')).toBe('一百零五');
+  });
+});
+
+describe('背诵镜内核 · 问题字集合', () => {
+  it('听错与漏读按原文的字归集：同一个字在两轮里键相同', () => {
+    const round1 = mistakeChars(alignTexts('疑是地上霜', '疑是地上双'));   // 听错「霜」
+    const round2 = mistakeChars(alignTexts('疑是地上霜', '疑是地上'));     // 漏读「霜」
+    expect(round1).toEqual(['霜']);
+    expect(round2).toEqual(['霜']);
+    expect(round2).toEqual(round1);                                       // 修复前：一轮 '双'、一轮 '霜'，判成“已改正”
   });
 });
 

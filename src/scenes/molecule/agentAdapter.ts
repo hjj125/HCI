@@ -68,3 +68,19 @@ export const MOLECULE_DEMOS: Record<string, MoleculeDemo> = {
     quiz: '两种结构化学式相同、连接方式不同——这叫什么？',
   },
 };
+
+/** 演示对象的关键词 → 脚本与叫法（语音“搭一个水分子”与打字请求共用；顺序即优先级）。 */
+const DEMO_WORDS: readonly (readonly [string, string, string])[] = [
+  ['水', 'demo-water', '一个水分子'], ['氧气', 'demo-oxygen', '氧气'], ['氧分子', 'demo-oxygen', '氧气'], ['二氧化碳', 'demo-co2', '二氧化碳'],
+  ['氨', 'demo-ammonia', '氨'], ['甲烷', 'demo-methane', '甲烷'],
+  // “异丁烷”“正丁烷”排在前面：只说“丁烷”时默认搭直链。
+  ['异丁烷', 'demo-butane-iso', '异丁烷'], ['正丁烷', 'demo-butane-n', '正丁烷'], ['丁烷', 'demo-butane-n', '正丁烷'],
+];
+
+/** 解析一句请求里的演示对象。要求带“搭 / 演示”这类动词，避免把闲聊里的“水”当成指令。 */
+export function matchMoleculeDemo(text: string): { script: string; zh: string } | null {
+  const t = text.replace(/\s/g, '');
+  if (!/搭|演示/.test(t)) return null;
+  for (const [word, script, zh] of DEMO_WORDS) if (t.includes(word)) return { script, zh };
+  return null;
+}

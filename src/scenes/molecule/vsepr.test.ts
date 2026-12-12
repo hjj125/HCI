@@ -98,6 +98,31 @@ describe('VSEPR 理想几何 · 教学键角', () => {
     expect(pos.get(1)!.x).toBeLessThan(pos.get(2)!.x); // 孤立 H 在第一个分量
     expect(isFinite(pos.get(1)!.y)).toBe(true);
   });
+
+  it('未成键的原子按行打包并整体居中：默认视野（约 ±3.5 × ±1.8）里一个都不丢', () => {
+    // 托盘连加 9 个原子：修复前沿 x 轴每 2.8 一个排开，第 3 个（x=5.6）起就落在视野外。
+    const atoms: Atom[] = Array.from({ length: 9 }, (_, i) => ({ id: i + 1, el: 'H' }));
+    const pos = vseprLayout(atoms, []);
+    expect(pos.size).toBe(9);
+    const xs = atoms.map(a => pos.get(a.id)!.x);
+    for (const [, p] of pos) {
+      expect(Math.abs(p.x)).toBeLessThanOrEqual(3.5);
+      expect(Math.abs(p.y)).toBeLessThanOrEqual(1.4);
+    }
+    const spots = atoms.map(a => { const p = pos.get(a.id)!; return `${p.x.toFixed(3)},${p.y.toFixed(3)}`; });
+    expect(new Set(spots).size).toBe(9); // 彼此不重叠
+    expect((Math.min(...xs) + Math.max(...xs)) / 2).toBeCloseTo(0, 6);
+  });
+
+  it('长链分子（正丁烷）上下不出视野', () => {
+    const spec = MOLECULE_DEMOS['demo-butane-n'];
+    const atoms: Atom[] = spec.atoms.map((el, i) => ({ id: i + 1, el }));
+    const bonds: Bond[] = spec.bonds.map(b => ({ a: b.a + 1, b: b.b + 1, order: b.order }));
+    for (const [, p] of vseprLayout(atoms, bonds)) {
+      expect(Math.abs(p.x)).toBeLessThanOrEqual(3.5);
+      expect(Math.abs(p.y)).toBeLessThanOrEqual(1.5);
+    }
+  });
 });
 
 describe('价键辅助', () => {

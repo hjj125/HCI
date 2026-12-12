@@ -1,11 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
 import { bus } from '../../core/interaction';
+import { useWheel } from '../../core/useWheel';
 import type { SceneProps } from '../types';
 import { useScenePolicy, useSceneSnapshot, useSceneVoicePolicy, useServices } from '../../core/services';
 import { BloomVerseView, PALETTES, type BloomVerseHandle, type PaletteId, type Quality } from './BloomVerseView';
-import { GestureEngine, type DriveGesture } from './gesture';
+import { GESTURE_TUNING, GestureEngine, type DriveGesture } from './gesture';
 import { FLOWERS } from './flower';
-import type { Landmark } from './bloom';
 
 const GESTURE_HINT: Record<DriveGesture, string> = {
   idle: '伸出你的手 · 握拳收拢花苞，五指张开让花绽放',
@@ -18,7 +18,7 @@ const GESTURE_HINT: Record<DriveGesture, string> = {
 
 /** 美术实验二 · BloomVerse 指尖绽放：程序化 3D 花朵 × 六种手势（开合/旋转/捏合/挥手风暴/双手花海）。 */
 export function BloomScene({ active }: SceneProps) {
-  const { notify, handVideo } = useServices();
+  const { notify, handVideo, startHand } = useServices();
   const [speciesIdx, setSpeciesIdx] = useState(0);
   const [palette, setPalette] = useState<PaletteId>('gild');
   const [quality, setQuality] = useState<Quality>('high');
@@ -38,8 +38,13 @@ export function BloomScene({ active }: SceneProps) {
   const drive = useRef(engine.current.state);
   const introStart = useRef(0);
   const lastHandAt = useRef(0);
+  const handSeenAt = useRef(0);     // 最近一次看到手的时间：引擎的“丢失宽限”按它计时
+  const handLost = useRef(false);   // 追踪丢失后置位：定时器据此推进引擎的“丢失 → 空闲呼吸”过渡
+  const lostUntil = useRef(0);      // 过渡的最长推进时间，到点交给鼠标/语音
   // 鼠标模式（手在画面时手势优先，但单击切换绽放始终可用）。
-  const mouse = useRef({ x: 0.5, y: 0.5, inside: false, lastX: 0.5, sea: false });
+  const mouse = useRef({ x: 0.5, y: 0.5, inside: false, lastX: 0.5, dragging: false, downX: 0, downY: 0, moved: false, lastT: 0 });
+  /** 鼠标/语音明确接管画面：停掉“丢手 → 空闲”的自动过渡，免得刚设好的绽放度/缩放被它拉回空闲值。 */
+  const releaseGesture = () => { handLost.current = false; };
 
   const emit = (intent: Parameters<typeof bus.emit>[0]['intent'], value?: string) =>
     bus.emit({ scene: 'art-bloom', source: 'mouse', intent, phase: 'end', value });
@@ -61,11 +66,12 @@ export function BloomScene({ active }: SceneProps) {
 
   // 手势策略：引擎推进 + 调试骨架绘制。
   useScenePolicy('art-bloom', sample => {
-    if (sample.phase === 'cancel') { lastHandAt.current = 0; return; }
+    if (sample.phase === 'cancel') { lastHandAt.current = 0; handLost.current = true; lostUntil.current = Date.now() + 8000; return; }
     const hands = sample.landmarks;
     if (!hands?.length) return;
-    lastHandAt.current = Date.now();
-    drive.current = engine.current.update(Date.now(), hands);
+    lastHandAt.current = handSeenAt.current = Date.now();
+    handLost.current = false;
+    drive.current = engine.current.update(handSeenAt.current, hands);
     if (debug) {
       const c = debugCanvas.current; const ctx = c?.getContext('2d');
       if (c && ctx) {
@@ -96,10 +102,17 @@ export function BloomScene({ active }: SceneProps) {
     return () => clearInterval(timer);
   }, [active, ritual]);
 
-  // 鼠标模式：旋转惯性衰减（仅当手不在画面）。
+  // 鼠标模式：旋转惯性衰减（仅当手不在画面）；手丢失后由定时器推进引擎的“丢失 → 空闲呼吸”过渡。
   useEffect(() => {
     if (!active) return;
     const timer = setInterval(() => {
+      // 采样只在有手时到达：丢手后引擎收不到任何帧，“宽限期 → 空闲呼吸”永远走不到，
+      // 画面会冻在丢手前最后一帧的手势上（手数、双手花海、绽放度都不回落）。这里按宽限期代为推进。
+      if (handLost.current && Date.now() - handSeenAt.current > GESTURE_TUNING.lostGraceMs) {
+        drive.current = engine.current.update(Date.now(), null);
+        const settled = Math.abs(drive.current.bloomTarget - GESTURE_TUNING.idleBloom) < 0.02 && Math.abs(drive.current.scaleTarget - 1) < 0.02;
+        if (settled || Date.now() > lostUntil.current) handLost.current = false;   // 到位（或超时）就停，不再和学生较劲
+      }
       if (Date.now() - lastHandAt.current < 800) return;
       drive.current.spinTarget *= 0.9;
     }, 60);
@@ -107,36 +120,66 @@ export function BloomScene({ active }: SceneProps) {
   }, [active]);
 
   const mouseActive = () => Date.now() - lastHandAt.current >= 800;
-  const pushMouseSpin = (nx: number) => {
-    const dx = nx - mouse.current.lastX;
-    mouse.current.lastX = nx;
-    drive.current.spinTarget = Math.max(-2.4, Math.min(2.4, drive.current.spinTarget * 0.5 + dx * 16));
-  };
+  /** 事件落在面板、遮罩等界面元素上时不算舞台操作（否则点面板按钮也会让花开合、吹散）。 */
+  const onStage = (e: React.PointerEvent | React.WheelEvent | React.MouseEvent) =>
+    !(e.target as HTMLElement).closest?.('button, a, input, label, .bloom-panel, .bloom-veil');
 
   const stagePos = (e: React.PointerEvent) => {
     const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
-    return { x: (e.clientX - r.left) / r.width, y: (e.clientY - r.top) / r.height };
+    return { x: (e.clientX - r.left) / r.width, y: (e.clientY - r.top) / r.height, px: e.clientX - r.left, py: e.clientY - r.top };
+  };
+
+  /** 鼠标移动：花随指针漂移；按住拖动时按“每秒移过几倍画面宽”给出旋转目标（与手势横移同一套增益）。 */
+  const dragMouse = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!mouseActive()) return;
+    const p = stagePos(e), m = mouse.current, now = performance.now();
+    m.x = p.x; m.y = p.y; m.inside = true;
+    drive.current.handX = p.x; drive.current.handY = p.y;
+    drive.current.present = true;
+    if (!m.dragging) return;
+    if (Math.hypot(p.px - m.downX, p.py - m.downY) > 6) m.moved = true;   // 超过阈值算拖动，松手时不再当作单击
+    const dt = Math.max(8, now - m.lastT) / 1000;
+    const vx = (p.x - m.lastX) / dt;
+    m.lastX = p.x; m.lastT = now;
+    drive.current.spinTarget = Math.max(-GESTURE_TUNING.spinMax, Math.min(GESTURE_TUNING.spinMax, drive.current.spinTarget * 0.4 + vx * GESTURE_TUNING.spinGain * 0.6));
+  };
+
+  const toggleSea = () => {
+    const d = drive.current;
+    d.sea = d.seaHold = !d.sea;   // 锁定：手不在画面时花海也不收起
+    d.seaRadius = 1.4;
+    if (d.sea) d.bloomTarget = 1;   // 花海需要主花同放
   };
 
   // 场景级语音：花种 / 色盘 / 盛开收拢 / 吹散 / 花海。
   useSceneVoicePolicy('art-bloom', text => {
     const t = text.replace(/\s/g, '');
-    const act = (msg: string, fn: () => void) => { fn(); notify(`语音 · ${msg}`); return true; };
-    const fi = FLOWERS.findIndex(f => t.includes(f.name));
-    if (fi >= 0) return act(`切换到${FLOWERS[fi].name}`, () => setSpeciesIdx(fi));
-    const pi = PALETTES.findIndex(p => t.includes(p.name.slice(0, 2)));
+    const act = (msg: string, fn: () => void) => { releaseGesture(); fn(); notify(`语音 · ${msg}`); return true; };
+    // 先认色盘全名再认花名：“鎏金玫瑰”是色盘，单说“玫瑰”才是花种；花种可用前两字作简称（如“幻想”）。
+    const pi = PALETTES.findIndex(p => t.includes(p.name));
     if (pi >= 0) return act(`切换到${PALETTES[pi].name}`, () => setPalette(PALETTES[pi].id));
+    const fi = FLOWERS.findIndex(f => t.includes(f.name) || t.includes(f.name.slice(0, 2)));
+    if (fi >= 0) return act(`切换到${FLOWERS[fi].name}`, () => setSpeciesIdx(fi));
+    const pj = PALETTES.findIndex(p => t.includes(p.name.slice(0, 2)));
+    if (pj >= 0) return act(`切换到${PALETTES[pj].name}`, () => setPalette(PALETTES[pj].id));
     if (t.includes('盛开')) return act('全开', () => { drive.current.bloomTarget = 1; });
     if (t.includes('收拢') || t.includes('花苞')) return act('花苞收拢', () => { drive.current.bloomTarget = 0.05; });
     if (t.includes('吹散') || t.includes('风暴')) return act('花瓣风暴', () => drive.current.stormQueue.push({ dirX: 1, dirY: 0, power: 1 }));
-    if (t.includes('花海')) return act('花海模式', () => { drive.current.sea = !drive.current.sea; drive.current.seaRadius = 1.4; });
+    if (t.includes('花海')) return act('花海模式', toggleSea);
     return false;
   });
+
+  // 滚轮缩放：React 的 onWheel 是被动监听，preventDefault 不生效，改用非被动监听接管。
+  useWheel(host, deltaY => {
+    if (!mouseActive()) return;
+    releaseGesture();
+    drive.current.scaleTarget = Math.max(0.55, Math.min(1.6, drive.current.scaleTarget * (deltaY < 0 ? 1.12 : 0.89)));
+  }, active);
 
   useEffect(() => bus.subscribe(e => {
     if (e.scene !== 'art-bloom') return;
     if (e.intent === 'reset') {
-      drive.current.bloomTarget = 0.05; drive.current.scaleTarget = 1; drive.current.sea = false;
+      drive.current.bloomTarget = 0.05; drive.current.scaleTarget = 1; drive.current.sea = false; drive.current.seaHold = false;
       notify('回到花苞，重新开始。');
     }
   }), [notify]);
@@ -161,10 +204,9 @@ export function BloomScene({ active }: SceneProps) {
     notify('作品已导出（PNG）。');
   };
 
+  // 开场邀请里的“开启摄像头”：直接走平台的手部识别开关（同一个开关在左下角叫“摄像头手势”）。
   const startCamera = () => {
-    const btn = [...document.querySelectorAll('button')].find(b => b.textContent?.includes('启用摄像头手势'));
-    if (btn) { btn.click(); notify('正在请求摄像头…'); }
-    else notify('请在左下角点击「启用摄像头手势」。');
+    notify(startHand() ? '正在请求摄像头…' : '摄像头已在启用中。');
   };
 
   const species = FLOWERS[speciesIdx];
@@ -179,29 +221,26 @@ export function BloomScene({ active }: SceneProps) {
       <button onClick={() => emit('reset')}>重置</button>
     </div>
     <div className="bloom-stage" ref={host}
-      onPointerMove={e => {
-        if (!mouseActive()) return;
-        const p = stagePos(e);
-        mouse.current.x = p.x; mouse.current.y = p.y; mouse.current.inside = true;
-        drive.current.handX = p.x; drive.current.handY = p.y;
-        drive.current.present = true;
-        pushMouseSpin(p.x);
-      }}
+      onPointerMove={dragMouse}
       onPointerDown={e => {
-        // 单击切换绽放/收拢（保持语义：点一下保持盛开，再点收拢）；位置与旋转让位给手势。
-        const p = stagePos(e);
-        mouse.current.inside = true;
-        mouse.current.lastX = p.x;
-        if (!mouseActive()) return;
-        drive.current.bloomTarget = drive.current.bloomTarget > 0.5 ? 0.06 : 1;
+        if (!onStage(e) || e.button !== 0 || !mouseActive()) return;
+        const m = mouse.current, p = stagePos(e);
+        releaseGesture();
+        m.inside = true; m.dragging = true; m.moved = false;
+        m.downX = p.px; m.downY = p.py; m.lastX = p.x; m.lastT = performance.now();
+        // 捕获指针：拖出舞台再松手也能收到 up，单击/拖动的判定不会悬空。
+        try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* 合成事件没有活动指针 */ }
       }}
+      onPointerUp={() => {
+        const m = mouse.current;
+        if (!m.dragging) return;
+        m.dragging = false;
+        // 单击（没拖出阈值）切换绽放/收拢——点一下保持盛开，再点收拢；拖动只旋转，不顺带开合。
+        if (!m.moved) drive.current.bloomTarget = drive.current.bloomTarget > 0.5 ? 0.06 : 1;
+      }}
+      onPointerCancel={() => { mouse.current.dragging = false; }}
       onPointerLeave={() => { mouse.current.inside = false; if (mouseActive()) drive.current.present = false; }}
-      onDoubleClick={() => { if (mouseActive()) drive.current.stormQueue.push({ dirX: 1, dirY: 0, power: 1 }); }}
-      onWheel={e => {
-        if (!mouseActive()) return;
-        e.preventDefault();
-        drive.current.scaleTarget = Math.max(0.55, Math.min(1.6, drive.current.scaleTarget * (e.deltaY < 0 ? 1.12 : 0.89)));
-      }}>
+      onDoubleClick={e => { if (onStage(e) && mouseActive()) drive.current.stormQueue.push({ dirX: 1, dirY: 0, power: 1 }); }}>
       <BloomVerseView hostRef={host} ref={view} active={active} species={speciesIdx} palette={palette} quality={quality} drive={drive} introStart={introStart} />
 
       {/* 品牌与提示层 */}
@@ -239,11 +278,7 @@ export function BloomScene({ active }: SceneProps) {
           </div>
           <div className="bloom-group bloom-tools">
             <button onClick={() => drive.current.stormQueue.push({ dirX: 1, dirY: 0, power: 1 })}>花瓣风暴</button>
-            <button className={drive.current.sea ? 'selected' : ''} onClick={() => {
-              drive.current.sea = !drive.current.sea;
-              drive.current.seaRadius = 1.4;
-              if (drive.current.sea) drive.current.bloomTarget = 1;   // 花海需要主花同放
-            }}>花海</button>
+            <button className={drive.current.sea ? 'selected' : ''} onClick={toggleSea}>花海</button>
             <button onClick={exportPhoto}>导出</button>
           </div>
           <label className="bloom-switch">

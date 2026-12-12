@@ -12,8 +12,10 @@ export const CAPITALS: Record<string, Capital> = {
   'Germany': { zh: '柏林', lat: 52.52, lon: 13.40 },
   'Russia': { zh: '莫斯科', lat: 55.76, lon: 37.62 },
   'India': { zh: '新德里', lat: 28.61, lon: 77.21 },
-  'Korea': { zh: '首尔', lat: 37.57, lon: 126.98 },
-  'Dem. Rep. Korea': { zh: '平壤', lat: 39.03, lon: 125.75 },
+  // 键必须是边界数据里的 NAME：Natural Earth 用的是 South Korea / North Korea（旧键写成 Korea / Dem. Rep. Korea，永远命不中）。
+  'South Korea': { zh: '首尔', lat: 37.57, lon: 126.98 },
+  'North Korea': { zh: '平壤', lat: 39.03, lon: 125.75 },
+  'Mongolia': { zh: '乌兰巴托', lat: 47.89, lon: 106.91 },
   'Egypt': { zh: '开罗', lat: 30.04, lon: 31.24 },
   'Australia': { zh: '堪培拉', lat: -35.28, lon: 149.13 },
   'Brazil': { zh: '巴西利亚', lat: -15.79, lon: -47.88 },
